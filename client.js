@@ -29,8 +29,6 @@ window.__ModuleLoader__.load({
     const INFO_ROUTE = 'api/session.pack-info';
     /** 修复历史版本写坏的会话日志。 */
     const REPAIR_ROUTE = 'api/session.repair';
-    /** 本 bundle 的版本，用于和 Host 对比。 */
-    const CLIENT_VERSION = '1.3.2';
     /** 超过这个体积就不在 JS 里缓冲，改交浏览器下载管理器。 */
     const MAX_BLOB_BYTES = 200 * 1024 * 1024;
 
@@ -368,12 +366,26 @@ window.__ModuleLoader__.load({
           { className: 'dsp-tab' },
           h(
             'div',
-            { className: hostInfo.kind === 'ok' && hostInfo.info.version === CLIENT_VERSION ? 'dsp-status' : 'dsp-status dsp-status-warn' },
+            { className: hostInfo.kind === 'ok' ? 'dsp-status' : 'dsp-status dsp-status-warn' },
             hostInfo.kind === 'loading'
               ? '正在检查插件状态…'
               : hostInfo.kind === 'down'
-                ? `Host 路由不可用（界面 v${CLIENT_VERSION}）：${hostInfo.error}——插件可能未生效，请重启桌面端`
-                : `插件 v${hostInfo.info.version} · 界面 v${CLIENT_VERSION} · ${hostInfo.info.routes.length} 条路由 · zstd ${hostInfo.info.zstd}${hostInfo.info.version === CLIENT_VERSION ? '' : '（版本不一致：重启桌面端以加载新代码）'}`,
+                ? `未就绪：${hostInfo.error}（Host 侧插件可能未加载，请重启桌面端）`
+                : `就绪 · ${hostInfo.info.routes.length} 条路由 · zstd ${hostInfo.info.zstd} · 输出 ${hostInfo.info.outDir}${hostInfo.info.version ? ` · Host v${hostInfo.info.version}` : ''}`,
+          ),
+          h(
+            'div',
+            { className: 'dsp-tab-row' },
+            h(
+              'button',
+              { type: 'button', className: 'dsp-btn', onClick: () => window.location.reload() },
+              '刷新界面',
+            ),
+            h(
+              'span',
+              { className: 'dsp-tab-hint' },
+              '插件更新后界面没变时点这里（只重载页面，不重启应用，会话不受影响）',
+            ),
           ),
           h('h3', { className: 'dsp-tab-title' }, '导出全部会话'),
           h(

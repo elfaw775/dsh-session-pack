@@ -268,3 +268,17 @@ corrupt Zstandard session log: first frame is not exactly one header line
   不勾则保持包内原路径（同机导入不会被误挪工作区）；
 - 遗留问题对照：旧版本导入后 DSH 报 `first frame is not exactly one header line`，
   用「修复会话日志」区块或 `/pack repair` 修，或勾选工作区后重新导入并覆盖。
+
+## 1.3.5 —— 状态行不再比版本号
+
+之前状态行比对「插件版本 vs 界面版本」，但界面版本是 `client.js` 里的硬编码常量，
+容易忘记同步，于是升级后会出现假的"版本不一致"红字（实际只是常量没跟上）。
+
+现在状态行只报**功能事实**：
+
+```
+就绪 · 4 条路由 · zstd native · 输出 ~/Downloads/dsh-session-pack · Host v1.3.5
+```
+
+并新增「刷新界面」按钮（`location.reload()`）：插件更新后客户端没变时点一下即可，
+**不需要重启应用**（只有 Host 侧代码变更才需要重启）。
