@@ -229,3 +229,11 @@ Host 侧新增的路由注册在 `connection.fetch` 上，只在 Web / Desktop �
 
 用法：设置 → 插件 → 会话打包 →「导入到本机工作区」填上本机目录（如 `~/projects/jingle`），
 再选择 ZIP 导入即可。
+
+## 1.3.2 —— 让版本差异一眼可见
+
+- 新增 `GET /api/session.pack-info`，返回 Host 侧插件版本、可用路由、zstd 能力、输出目录；
+- 设置页「会话打包」tab 顶部显示状态行：`插件 vX · 界面 vY · N 条路由 · zstd native`，
+  版本不一致或路由不可用时标红并提示重启桌面端（此前界面完全看不出跑的是旧代码）；
+- 权限类错误（`EACCES`/`EPERM`）附带可操作的提示：改用有写权限的目标工作区，或升级到 1.3.1+；
+- `pack_diagnostics` 与 `/pack doctor` 会列出全部四条路由。

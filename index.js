@@ -39,6 +39,9 @@ export const UNPACK_ROUTE = '/api/session.unpack';
 /** 全量打包路由（结果写盘，不经浏览器传输）。 */
 export const PACK_ALL_ROUTE = '/api/session.pack-all';
 
+/** 自检路由：让界面能直接显示 Host 侧版本与路由状态。 */
+export const INFO_ROUTE = '/api/session.pack-info';
+
 /** 插件版本：直接读 manifest，避免自检里的版本号与 package.json 不同步。 */
 const PLUGIN_VERSION = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 
@@ -259,7 +262,12 @@ export function apply(ctx, config = {}) {
         outDir: cfg.outDir,
         connection: diagnostics.route.connection ? 'available' : 'missing',
         injectRan: diagnostics.route.injected,
-        routes: { [PACK_ROUTE]: diagnostics.route.registered, [UNPACK_ROUTE]: diagnostics.route.registered },
+        routes: {
+          [PACK_ROUTE]: diagnostics.route.registered,
+          [UNPACK_ROUTE]: diagnostics.route.registered,
+          [PACK_ALL_ROUTE]: diagnostics.route.registered,
+          [INFO_ROUTE]: diagnostics.route.registered,
+        },
         routeError: diagnostics.route.error,
         clientBundle: fs.existsSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'client.js')),
         sessions: discoverSessions(dshHome).length,
@@ -331,6 +339,22 @@ export function apply(ctx, config = {}) {
       methods: ['POST'],
       requestBody: 'buffered',
       fetch: async (request) => unpackHttpResponse(request, { cfg, dshHome }),
+    });
+    connection.fetch.register({
+      path: INFO_ROUTE,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            version: PLUGIN_VERSION,
+            zstd: typeof zlib.zstdCompressSync === 'function' ? 'native' : 'raw-block',
+            routes: [PACK_ROUTE, UNPACK_ROUTE, PACK_ALL_ROUTE],
+            outDir: cfg.outDir,
+            dshHome,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } },
+        ),
     });
     connection.fetch.register({
       path: PACK_ALL_ROUTE,
@@ -564,6 +588,7 @@ async function handleCommand(invocation, { dshHome, cfg, runPack, runRestore }) 
         `  下载路由 ${PACK_ROUTE}: ${route.registered ? '已注册' : '未注册'}${route.error ? `（${route.error}）` : ''}`,
         `  导入路由 ${UNPACK_ROUTE}: ${route.registered ? '已注册' : '未注册'}`,
         `  全量打包路由 ${PACK_ALL_ROUTE}: ${route.registered ? '已注册' : '未注册'}`,
+        `  自检路由 ${INFO_ROUTE}: ${route.registered ? '已注册' : '未注册'}`,
         `  客户端 bundle: ${fs.existsSync(clientPath) ? clientPath : '缺失'}`,
         `  会话数: ${discoverSessions(dshHome).length}`,
       ];

@@ -25,6 +25,10 @@ window.__ModuleLoader__.load({
     const UNPACK_ROUTE = 'api/session.unpack';
     /** 全量打包（写盘，不经浏览器）。 */
     const PACK_ALL_ROUTE = 'api/session.pack-all';
+    /** 自检：Host 侧版本与路由状态。 */
+    const INFO_ROUTE = 'api/session.pack-info';
+    /** 本 bundle 的版本，用于和 Host 对比。 */
+    const CLIENT_VERSION = '1.3.2';
     /** 超过这个体积就不在 JS 里缓冲，改交浏览器下载管理器。 */
     const MAX_BLOB_BYTES = 200 * 1024 * 1024;
 
@@ -45,6 +49,17 @@ window.__ModuleLoader__.load({
 
     function messageOf(error) {
       return error instanceof Error ? error.message : String(error);
+    }
+
+    /** 把底层错误翻译成能指导操作的文案。 */
+    function explain(message) {
+      if (/EACCES|EPERM|permission denied/i.test(message)) {
+        return `${message}\n提示：该路径当前不可写。可以在「导入到本机工作区」里换成有写权限的目录，或升级插件到 1.3.1+（目录创建失败不再中断导入）。`;
+      }
+      if (/404|401/.test(message)) {
+        return `${message}\n提示：Host 侧路由不可用，通常是插件版本比界面旧——重启一次桌面端，或在「插件状态」一行确认版本。`;
+      }
+      return message;
     }
 
     /** 用对象 URL 触发下载，避免依赖页面 scheme 对 download 属性的支持。 */
@@ -104,6 +119,8 @@ window.__ModuleLoader__.load({
 .dsp-item-icon { display: inline-flex; flex: none; width: 14px; height: 14px; align-items: center; justify-content: center; color: var(--dsw-alias-menu-icon, currentColor); }
 .dsp-item-error { color: var(--dsw-alias-state-error-primary); }
 .dsp-tab { display: flex; flex-direction: column; gap: 12px; }
+.dsp-status { font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-secondary, inherit); opacity: .85; }
+.dsp-status-warn { color: var(--dsw-alias-state-error-primary); opacity: 1; }
 .dsp-tab-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--dsw-alias-label-primary); }
 .dsp-tab-hint { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, inherit); opacity: .8; }
 .dsp-tab-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -125,7 +142,7 @@ window.__ModuleLoader__.load({
 .dsp-btn:disabled { opacity: .6; cursor: default; }
 .dsp-btn-primary { border-color: var(--dsw-alias-brand-primary, currentColor); }
 .dsp-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary, inherit); }
-.dsp-result { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-primary); }
+.dsp-result { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-primary); white-space: pre-wrap; }
 .dsp-result-error { color: var(--dsw-alias-state-error-primary); }
 .dsp-detail { max-height: 180px; overflow: auto; margin: 6px 0 0; padding: 8px;
   font-size: 11px; line-height: 16px; white-space: pre-wrap;
@@ -226,6 +243,16 @@ window.__ModuleLoader__.load({
         const [includeMedia, setIncludeMedia] = React.useState(true);
         const [includeJsonl, setIncludeJsonl] = React.useState(false);
         const [exportState, setExportState] = React.useState({ kind: 'idle', text: null });
+        const [hostInfo, setHostInfo] = React.useState({ kind: 'loading' });
+
+        React.useEffect(() => {
+          let alive = true;
+          fetch(INFO_ROUTE, { credentials: 'same-origin', cache: 'no-store' })
+            .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+            .then((info) => { if (alive) setHostInfo({ kind: 'ok', info }); })
+            .catch((error) => { if (alive) setHostInfo({ kind: 'down', error: messageOf(error) }); });
+          return () => { alive = false; };
+        }, []);
 
         const exportAll = async () => {
           setExportState({ kind: 'busy', text: '正在打包全部会话，100+ 个会话可能需要约 1 分钟…' });
@@ -245,7 +272,7 @@ window.__ModuleLoader__.load({
               detail: payload.zipPath,
             });
           } catch (error) {
-            setExportState({ kind: 'error', text: messageOf(error) });
+            setExportState({ kind: 'error', text: explain(messageOf(error)) });
           }
         };
 
@@ -277,7 +304,7 @@ window.__ModuleLoader__.load({
             }
             applyResult(await response.json());
           } catch (error) {
-            setState({ kind: 'error', text: messageOf(error) });
+            setState({ kind: 'error', text: explain(messageOf(error)) });
           }
         };
 
@@ -307,6 +334,15 @@ window.__ModuleLoader__.load({
         return h(
           'div',
           { className: 'dsp-tab' },
+          h(
+            'div',
+            { className: hostInfo.kind === 'ok' && hostInfo.info.version === CLIENT_VERSION ? 'dsp-status' : 'dsp-status dsp-status-warn' },
+            hostInfo.kind === 'loading'
+              ? '正在检查插件状态…'
+              : hostInfo.kind === 'down'
+                ? `Host 路由不可用（界面 v${CLIENT_VERSION}）：${hostInfo.error}——插件可能未生效，请重启桌面端`
+                : `插件 v${hostInfo.info.version} · 界面 v${CLIENT_VERSION} · ${hostInfo.info.routes.length} 条路由 · zstd ${hostInfo.info.zstd}${hostInfo.info.version === CLIENT_VERSION ? '' : '（版本不一致：重启桌面端以加载新代码）'}`,
+          ),
           h('h3', { className: 'dsp-tab-title' }, '导出全部会话'),
           h(
             'p',
