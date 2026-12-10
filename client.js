@@ -238,6 +238,8 @@ window.__ModuleLoader__.load({
         const [path, setPath] = React.useState('');
         const [overwrite, setOverwrite] = React.useState(false);
         const [targetCwd, setTargetCwd] = React.useState('');
+        const [remapCwd, setRemapCwd] = React.useState(false);
+        const [defaultCwd, setDefaultCwd] = React.useState('');
         const [state, setState] = React.useState({ kind: 'idle', text: null });
         const fileRef = React.useRef(null);
 
@@ -275,7 +277,11 @@ window.__ModuleLoader__.load({
           let alive = true;
           fetch(INFO_ROUTE, { credentials: 'same-origin', cache: 'no-store' })
             .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-            .then((info) => { if (alive) setHostInfo({ kind: 'ok', info }); })
+            .then((info) => {
+              if (!alive) return;
+              setHostInfo({ kind: 'ok', info });
+              if (info?.defaultTargetCwd) setDefaultCwd(info.defaultTargetCwd);
+            })
             .catch((error) => { if (alive) setHostInfo({ kind: 'down', error: messageOf(error) }); });
           return () => { alive = false; };
         }, []);
@@ -339,7 +345,7 @@ window.__ModuleLoader__.load({
           const bytes = await file.arrayBuffer();
           const params = [];
           if (overwrite) params.push('overwrite=1');
-          if (targetCwd.trim()) params.push(`targetCwd=${encodeURIComponent(targetCwd.trim())}`);
+          if (remapCwd && targetCwd.trim()) params.push(`targetCwd=${encodeURIComponent(targetCwd.trim())}`);
           const url = params.length ? `${UNPACK_ROUTE}?${params.join('&')}` : UNPACK_ROUTE;
           await post({ url, headers: { 'content-type': 'application/zip' }, body: bytes });
         };
@@ -352,7 +358,7 @@ window.__ModuleLoader__.load({
           }
           return post({
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ zipPath: value, overwrite, targetCwd: targetCwd.trim() || undefined }),
+            body: JSON.stringify({ zipPath: value, overwrite, targetCwd: remapCwd ? targetCwd.trim() || undefined : undefined }),
           });
         };
 
@@ -451,18 +457,25 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'dsp-tab-row' },
+            h(
+              'label',
+              { className: 'dsp-check' },
+              h('input', { type: 'checkbox', checked: remapCwd, onChange: (e) => setRemapCwd(e.target.checked) }),
+              '导入到本机工作区',
+            ),
             h('input', {
               type: 'text',
               className: 'dsp-input',
-              placeholder: '导入到本机工作区（留空则沿用包内原路径）',
-              value: targetCwd,
+              disabled: !remapCwd,
+              placeholder: defaultCwd || '例如 /Users/<username>',
+              value: targetCwd || (remapCwd ? defaultCwd : ''),
               onChange: (e) => setTargetCwd(e.target.value),
             }),
           ),
           h(
             'p',
             { className: 'dsp-tab-hint' },
-            '跨机器导入务必填写：包内记录的是原机器的目录，本机不存在时要么无法创建、要么会话不归组。填了就会把会话改挂到这个目录。',
+            '跨机器导入建议勾选：包内记录的是原机器的目录，本机通常不存在，会话会「导入成功但不归组」。勾选后会把会话改挂到该目录（默认填 DSH 默认工作区，可改成任意有写权限的路径）。同机导入不要勾，避免把会话挪到别的工作区。',
           ),
           h('h3', { className: 'dsp-tab-title' }, '修复会话日志'),
           h(

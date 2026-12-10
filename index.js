@@ -124,6 +124,28 @@ function summarizeRestore(r) {
   return lines.join('\n');
 }
 
+/**
+ * 猜一个"本机可写的工作区"作为导入默认值：优先 DSH 自己的默认工作区，
+ * 其次用户主目录。仅用于界面预填，不会被自动套用。
+ * @param {string} dshHome
+ * @returns {string}
+ */
+function defaultTargetCwd(dshHome) {
+  try {
+    const file = path.join(dshHome, 'storages', 'workspace.json');
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const id = data?.global?.defaultWorkspaceId;
+    const record = id ? data?.tables?.workspaces?.[id] : null;
+    if (record?.path && path.isAbsolute(record.path)) return record.path;
+    for (const item of Object.values(data?.tables?.workspaces ?? {})) {
+      if (item?.path && path.isAbsolute(item.path)) return item.path;
+    }
+  } catch {
+    /* 读不到就用主目录 */
+  }
+  return os.homedir();
+}
+
 /** 运行时诊断信息，供 `/pack doctor` 自检使用。 */
 const diagnostics = { route: { connection: false, registered: false, injected: false, error: null }, startedAt: Date.now() };
 
@@ -352,9 +374,10 @@ export function apply(ctx, config = {}) {
           JSON.stringify({
             version: PLUGIN_VERSION,
             zstd: typeof zlib.zstdCompressSync === 'function' ? 'native' : 'raw-block',
-            routes: [PACK_ROUTE, UNPACK_ROUTE, PACK_ALL_ROUTE],
+            routes: [PACK_ROUTE, UNPACK_ROUTE, PACK_ALL_ROUTE, REPAIR_ROUTE],
             outDir: cfg.outDir,
             dshHome,
+            defaultTargetCwd: defaultTargetCwd(dshHome),
           }),
           { status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } },
         ),

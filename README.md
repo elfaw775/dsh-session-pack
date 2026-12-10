@@ -258,3 +258,13 @@ corrupt Zstandard session log: first frame is not exactly one header line
   - 路由 `POST /api/session.repair`；
   - CLI `dsh-session-pack repair [--dry-run]`。
   修复为原子替换，内容逐字节不变，只会重新分帧；已合规的会话不会被改动。
+
+## 1.3.4 —— 导入时预填本机工作区
+
+- `GET /api/session.pack-info` 增加 `defaultTargetCwd`：优先取 DSH 自己的默认工作区
+  （`storages/workspace.json` 的 `global.defaultWorkspaceId` → `tables.workspaces[id].path`），
+  取不到则退回用户主目录；
+- 设置页导入段改为「☐ 导入到本机工作区」勾选 + 路径输入，**勾选后自动预填**该默认路径，可改；
+  不勾则保持包内原路径（同机导入不会被误挪工作区）；
+- 遗留问题对照：旧版本导入后 DSH 报 `first frame is not exactly one header line`，
+  用「修复会话日志」区块或 `/pack repair` 修，或勾选工作区后重新导入并覆盖。
