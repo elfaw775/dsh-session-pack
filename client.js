@@ -120,6 +120,21 @@ window.__ModuleLoader__.load({
 .dsp-item-error { color: var(--dsw-alias-state-error-primary); }
 .dsp-tab { display: flex; flex-direction: column; gap: 12px; }
 .dsp-status { font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-secondary, inherit); opacity: .85; }
+.dsp-drop {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  padding: 18px 12px; cursor: pointer; text-align: center;
+  border: 1px dashed var(--dsw-alias-border-l2, rgba(127,127,127,.45));
+  border-radius: var(--dsw-radius-md, 8px);
+  background: transparent; transition: background .12s ease, border-color .12s ease;
+}
+.dsp-drop:hover { background: var(--dsw-alias-bg-l2, rgba(127,127,127,.06)); }
+.dsp-drop:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary, currentColor); outline-offset: 2px; }
+.dsp-drop-active {
+  border-color: var(--dsw-alias-brand-primary, currentColor);
+  background: var(--dsw-alias-bg-l2, rgba(127,127,127,.1));
+}
+.dsp-drop-title { font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+.dsp-drop-hint { font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-secondary, inherit); opacity: .85; }
 .dsp-status-warn { color: var(--dsw-alias-state-error-primary); opacity: 1; }
 .dsp-tab-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--dsw-alias-label-primary); }
 .dsp-tab-hint { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, inherit); opacity: .8; }
@@ -246,6 +261,7 @@ window.__ModuleLoader__.load({
         const [includeJsonl, setIncludeJsonl] = React.useState(false);
         const [exportState, setExportState] = React.useState({ kind: 'idle', text: null });
         const [hostInfo, setHostInfo] = React.useState({ kind: 'loading' });
+        const [dragOver, setDragOver] = React.useState(false);
         const [repairState, setRepairState] = React.useState({ kind: 'idle', text: null });
 
         const repairLogs = async (dryRun) => {
@@ -338,14 +354,35 @@ window.__ModuleLoader__.load({
           }
         };
 
+        /**
+         * 导入一个 File（来自文件选择器或拖拽）。
+         * Electron 的 File 带原生 path，此时直接按路径导入：大包不必过一遍浏览器内存，
+         * 也不受 HTTP 请求体上限限制；拿不到路径（纯浏览器环境）才走二进制上传。
+         */
         const importFile = async (file) => {
           if (!file) return;
-          const bytes = await file.arrayBuffer();
-          const params = [];
-          if (overwrite) params.push('overwrite=1');
-          if (remapCwd && targetCwd.trim()) params.push(`targetCwd=${encodeURIComponent(targetCwd.trim())}`);
-          const url = params.length ? `${UNPACK_ROUTE}?${params.join('&')}` : UNPACK_ROUTE;
-          await post({ url, headers: { 'content-type': 'application/zip' }, body: bytes });
+          const nativePath = typeof file.path === 'string' && file.path ? file.path : null;
+          try {
+            if (nativePath) {
+              await post({
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  zipPath: nativePath,
+                  overwrite,
+                  targetCwd: remapCwd ? targetCwd.trim() || undefined : undefined,
+                }),
+              });
+              return;
+            }
+            const bytes = await file.arrayBuffer();
+            const params = [];
+            if (overwrite) params.push('overwrite=1');
+            if (remapCwd && targetCwd.trim()) params.push(`targetCwd=${encodeURIComponent(targetCwd.trim())}`);
+            const url = params.length ? `${UNPACK_ROUTE}?${params.join('&')}` : UNPACK_ROUTE;
+            await post({ url, headers: { 'content-type': 'application/zip' }, body: bytes });
+          } catch (error) {
+            setState({ kind: 'error', text: explain(messageOf(error)) });
+          }
         };
 
         const importPath = () => {
@@ -361,6 +398,40 @@ window.__ModuleLoader__.load({
         };
 
         const busy = state.kind === 'busy';
+        const onDrop = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          setDragOver(false);
+          if (busy) return;
+          const file = event.dataTransfer?.files?.[0];
+          if (!file) {
+            setState({ kind: 'error', text: '没有识别到文件，请拖入一个 .zip 压缩包' });
+            return;
+          }
+          importFile(file);
+        };
+        const dropZone = h(
+          'div',
+          {
+            className: dragOver ? 'dsp-drop dsp-drop-active' : 'dsp-drop',
+            onClick: () => fileRef.current?.click(),
+            onDragOver: (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              if (!busy) setDragOver(true);
+            },
+            onDragLeave: () => setDragOver(false),
+            onDrop,
+            role: 'button',
+            tabIndex: 0,
+            onKeyDown: (event) => {
+              if (event.key === 'Enter' || event.key === ' ') fileRef.current?.click();
+            },
+          },
+          h('div', { className: 'dsp-drop-title' }, dragOver ? '松开即可导入' : '把 ZIP 拖到这里'),
+          h('div', { className: 'dsp-drop-hint' }, busy ? '正在导入，请稍候…' : '也可以点击这里选择文件；拖入的包会按本机路径直接导入'),
+        );
+
         return h(
           'div',
           { className: 'dsp-tab' },
@@ -384,7 +455,7 @@ window.__ModuleLoader__.load({
             h(
               'span',
               { className: 'dsp-tab-hint' },
-              '插件更新后界面没变时点这里（只重载页面，不重启应用，会话不受影响）',
+              '重载页面（不重启应用）。注意：换成新的插件文件后仍需重启应用——客户端 bundle 在启动时快照，重载页面不会换成新代码。',
             ),
           ),
           h('h3', { className: 'dsp-tab-title' }, '导出全部会话'),
@@ -443,17 +514,13 @@ window.__ModuleLoader__.load({
               },
             }),
             h(
-              'button',
-              { type: 'button', className: 'dsp-btn dsp-btn-primary', disabled: busy, onClick: () => fileRef.current?.click() },
-              '选择 ZIP 文件导入',
-            ),
-            h(
               'label',
               { className: 'dsp-check' },
               h('input', { type: 'checkbox', checked: overwrite, onChange: (e) => setOverwrite(e.target.checked) }),
               '覆盖已存在会话',
             ),
           ),
+          dropZone,
           h(
             'div',
             { className: 'dsp-tab-row' },
@@ -524,6 +591,20 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'remote'],
       apply(ctx) {
+        // 拖到非拖拽区时阻止默认行为，否则桌面端会直接打开该文件、把界面顶掉
+        ctx.effect(() => {
+          const guard = (event) => {
+            if (event.defaultPrevented) return;
+            event.preventDefault();
+          };
+          window.addEventListener('dragover', guard);
+          window.addEventListener('drop', guard);
+          return () => {
+            window.removeEventListener('dragover', guard);
+            window.removeEventListener('drop', guard);
+          };
+        }, 'session-pack: drag guard');
+
         ctx.effect(() => {
           const style = document.createElement('style');
           style.dataset.plugin = 'dsh-session-pack';

@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-pack",
-  "version": "1.3.5",
+  "version": "1.3.6",
   "description": "DSH 会话打包/还原：把 DeepSeek Harness 的会话打成 ZIP 便于上传，也能从 ZIP 还原会话与工作区",
   "keywords": [
     "dsh",
