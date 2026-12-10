@@ -20,7 +20,7 @@ import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
-import { pack, restore, listZips, listRestorable, discoverSessions, readLog, projectKey, fmtBytes } from './engine.js';
+import { pack, restore, listZips, listRestorable, discoverSessions, readLog, projectKey, fmtBytes, repairSessionLogs } from './engine.js';
 
 /** Cordis 插件名。 */
 export const name = 'session-pack';
@@ -41,6 +41,9 @@ export const PACK_ALL_ROUTE = '/api/session.pack-all';
 
 /** 自检路由：让界面能直接显示 Host 侧版本与路由状态。 */
 export const INFO_ROUTE = '/api/session.pack-info';
+
+/** 修复历史版本写坏的会话日志（第一帧不合规）。 */
+export const REPAIR_ROUTE = '/api/session.repair';
 
 /** 插件版本：直接读 manifest，避免自检里的版本号与 package.json 不同步。 */
 const PLUGIN_VERSION = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
@@ -362,6 +365,12 @@ export function apply(ctx, config = {}) {
       requestBody: 'buffered',
       fetch: async (request) => packAllResponse(request, { cfg, dshHome }),
     });
+    connection.fetch.register({
+      path: REPAIR_ROUTE,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => repairResponse(request, { dshHome }),
+    });
     routeState.registered = true;
     routeState.error = null;
   };
@@ -391,6 +400,31 @@ export function apply(ctx, config = {}) {
 
   // 插件卸载时等待在跑的任务收敛
   ctx.effect(() => () => Promise.allSettled([...active]));
+}
+
+/**
+ * 修复会话日志：把"第一帧不是单行 header"的文件按 DSH 规则重新分帧。
+ * @param request - Fetch Request（可选 JSON：dryRun）
+ * @param deps - DSH 数据目录
+ */
+async function repairResponse(request, { dshHome }) {
+  const json = (body, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
+  const body = await request.json().catch(() => ({}));
+  try {
+    const report = repairSessionLogs({ dshHome, dryRun: body?.dryRun === true });
+    return json({
+      ok: true,
+      scanned: report.scanned,
+      broken: report.broken.length,
+      repaired: report.repaired.length,
+      failed: report.failed.length,
+      dryRun: report.dryRun,
+      details: [...report.broken.map((b) => `损坏：${b.id} — ${b.reason}`), ...report.failed.map((f) => `失败：${f.id} — ${f.reason}`)].slice(0, 20),
+    });
+  } catch (error) {
+    return json({ ok: false, error: error instanceof Error ? error.message : String(error) }, 500);
+  }
 }
 
 /** 在 worker 线程里跑打包，避免阻塞 Host 主进程。 */
@@ -576,6 +610,17 @@ async function handleCommand(invocation, { dshHome, cfg, runPack, runRestore }) 
   const sub = (words[0] ?? '').toLowerCase();
 
   try {
+    if (sub === 'repair' || sub === 'fix') {
+      const report = repairSessionLogs({ dshHome, dryRun: flags.has('--dry-run') });
+      const lines = [
+        report.dryRun ? '（演练，未写入）' : '',
+        `扫描 ${report.scanned} 个会话：损坏 ${report.broken.length} 个，修复 ${report.repaired.length} 个，失败 ${report.failed.length} 个`,
+      ].filter(Boolean);
+      for (const b of report.broken.slice(0, 8)) lines.push(`  · ${b.id} — ${b.reason}`);
+      for (const f of report.failed.slice(0, 8)) lines.push(`  · 失败 ${f.id} — ${f.reason}`);
+      return ok(lines.join('\n'));
+    }
+
     if (sub === 'doctor') {
       const route = diagnostics.route;
       const clientPath = path.join(path.dirname(new URL(import.meta.url).pathname), 'client.js');
@@ -589,6 +634,7 @@ async function handleCommand(invocation, { dshHome, cfg, runPack, runRestore }) 
         `  导入路由 ${UNPACK_ROUTE}: ${route.registered ? '已注册' : '未注册'}`,
         `  全量打包路由 ${PACK_ALL_ROUTE}: ${route.registered ? '已注册' : '未注册'}`,
         `  自检路由 ${INFO_ROUTE}: ${route.registered ? '已注册' : '未注册'}`,
+        `  修复路由 ${REPAIR_ROUTE}: ${route.registered ? '已注册' : '未注册'}`,
         `  客户端 bundle: ${fs.existsSync(clientPath) ? clientPath : '缺失'}`,
         `  会话数: ${discoverSessions(dshHome).length}`,
       ];

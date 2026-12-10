@@ -596,7 +596,7 @@ export async function restore(options) {
 
       // 原始日志只在"输入不是 zstd"或"头字段被改写"时重新压缩
       if (!isZstd || payloadText !== text) {
-        const zstd = recompress(payloadText);
+        const zstd = encodeSessionLog(payloadText);
         if (!zstd) {
           result.failed.push({ id, reason: '当前运行环境不支持 zstd 压缩，无法写入/改写会话日志' });
           continue;
@@ -756,16 +756,151 @@ function tryReadHeader(file) {
  * @param {string} text - 会话日志文本（JSONL）
  * @returns {Buffer} 合法的单帧 zstd 数据
  */
-function recompress(text) {
-  const body = Buffer.from(text, 'utf8');
+/** 单个压缩帧：优先 Node 自带 zstd，缺失时用零依赖 Raw block 编码。 */
+function compressFrame(buffer) {
   if (typeof zlib.zstdCompressSync === 'function') {
     try {
-      return zlib.zstdCompressSync(body);
+      return zlib.zstdCompressSync(buffer);
     } catch {
       /* 落到 Raw block 编码 */
     }
   }
-  return zstdStore(body);
+  return zstdStore(buffer);
+}
+
+/** 事件帧的目标大小：过小则帧数暴涨，过大则单帧解码占用变高。 */
+const EVENT_FRAME_BYTES = 64 * 1024;
+
+/**
+ * 把 JSONL 文本编码成 DSH 认可的**多帧** zstd 日志。
+ *
+ * DSH 的读取器要求第一帧「解压后正好是一行 header + 一个换行」
+ * （见 dsh-session-persistence-jsonl 的 assertZstdHeaderFrame），
+ * 其余事件按批成帧。整份日志压成一帧会被判定为损坏，因此必须分帧。
+ *
+ * @param {string} text - 会话日志文本（首行为 header）
+ * @returns {Buffer} 多帧 zstd 数据
+ */
+export function encodeSessionLog(text) {
+  const lines = text.split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  if (!lines.length) throw new Error('会话日志为空');
+
+  const frames = [compressFrame(Buffer.from(lines[0] + '\n', 'utf8'))];
+  let batch = [];
+  let size = 0;
+  const flush = () => {
+    if (!batch.length) return;
+    frames.push(compressFrame(Buffer.from(batch.join('\n') + '\n', 'utf8')));
+    batch = [];
+    size = 0;
+  };
+  for (let i = 1; i < lines.length; i++) {
+    batch.push(lines[i]);
+    size += lines[i].length + 1;
+    if (size >= EVENT_FRAME_BYTES) flush();
+  }
+  flush();
+  return Buffer.concat(frames);
+}
+
+/**
+ * 校验一份日志的"第一帧"是否符合 DSH 要求（仅一行 header）。
+ * @param {Buffer} bytes - 完整的 .jsonl.zstd 内容
+ * @returns {{ ok: boolean, reason?: string, header?: object }}
+ */
+export function checkSessionLogFraming(bytes) {
+  const { text, frames } = decompressFrames(bytes);
+  if (frames === 0) return { ok: false, reason: '没有可解码的 zstd 帧' };
+  // 只取第一帧的明文
+  const first = decompressFrames(bytes.subarray(0, frameLength(bytes))).text;
+  if (first.length === 0) return { ok: false, reason: '第一帧为空' };
+  if (first.indexOf('\n') !== first.length - 1) {
+    return { ok: false, reason: `第一帧不是单行 header（含 ${first.split('\n').length - 1} 个换行）` };
+  }
+  let header;
+  try {
+    header = JSON.parse(first);
+  } catch {
+    return { ok: false, reason: '第一帧不是合法 JSON' };
+  }
+  return { ok: true, header, frames, records: text.split('\n').filter(Boolean).length };
+}
+
+/** 读取第一个 zstd 帧的结束偏移。 */
+function frameLength(buf) {
+  const MAGIC = 0xfd2fb528;
+  if (buf.length < 4 || buf.readUInt32LE(0) !== MAGIC) throw new Error('不是 zstd 帧');
+  let p = 4;
+  const fhd = buf[p++];
+  const fcsFlag = fhd >> 6;
+  const singleSegment = (fhd >> 5) & 1;
+  const checksum = (fhd >> 2) & 1;
+  if (!singleSegment) p += 1;
+  p += [0, 1, 2, 4][fhd & 3];
+  p += [singleSegment ? 1 : 0, 2, 4, 8][fcsFlag];
+  for (;;) {
+    const bh = buf.readUIntLE(p, 3);
+    p += 3;
+    const last = bh & 1;
+    const type = (bh >> 1) & 3;
+    const size = bh >> 3;
+    p += type === 1 ? 1 : size;
+    if (last) break;
+  }
+  if (checksum) p += 4;
+  return p;
+}
+
+/**
+ * 扫描并修复"第一帧不是单行 header"的会话日志（历史版本重压缩留下的损坏文件）。
+ * 修复方式是：解出全部文本 → 按 DSH 规则重新分帧 → 原子替换。
+ *
+ * @param {object} [options]
+ * @param {string} [options.dshHome]
+ * @param {boolean} [options.dryRun]
+ * @returns {{scanned: number, broken: object[], repaired: object[], failed: object[], dryRun: boolean}}
+ */
+export function repairSessionLogs(options = {}) {
+  const dshHome = resolveDshHome(options.dshHome);
+  const dryRun = options.dryRun === true;
+  const report = { scanned: 0, broken: [], repaired: [], failed: [], dryRun };
+
+  for (const entry of discoverSessions(dshHome)) {
+    report.scanned++;
+    let bytes;
+    try {
+      bytes = fs.readFileSync(entry.file);
+    } catch (error) {
+      report.failed.push({ id: entry.id, reason: `读取失败：${error.message}` });
+      continue;
+    }
+    let check;
+    try {
+      check = checkSessionLogFraming(bytes);
+    } catch (error) {
+      report.failed.push({ id: entry.id, reason: `无法解析：${error.message}` });
+      continue;
+    }
+    if (check.ok) continue;
+
+    report.broken.push({ id: entry.id, file: entry.file, reason: check.reason });
+    if (dryRun) continue;
+
+    try {
+      const { text } = decompressFrames(bytes);
+      const rebuilt = encodeSessionLog(text);
+      const verified = checkSessionLogFraming(rebuilt);
+      if (!verified.ok) throw new Error(`重建后仍不合规：${verified.reason}`);
+      const tmp = `${entry.file}.repair-${process.pid}`;
+      fs.writeFileSync(tmp, rebuilt);
+      fs.renameSync(tmp, entry.file);
+      report.repaired.push({ id: entry.id, file: entry.file, records: verified.records, frames: verified.frames });
+    } catch (error) {
+      report.failed.push({ id: entry.id, reason: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return report;
 }
 
 export async function listRestorable(zipPath) {

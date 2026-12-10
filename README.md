@@ -237,3 +237,24 @@ Host 侧新增的路由注册在 `connection.fetch` 上，只在 Web / Desktop �
   版本不一致或路由不可用时标红并提示重启桌面端（此前界面完全看不出跑的是旧代码）；
 - 权限类错误（`EACCES`/`EPERM`）附带可操作的提示：改用有写权限的目标工作区，或升级到 1.3.1+；
 - `pack_diagnostics` 与 `/pack doctor` 会列出全部四条路由。
+
+## 1.3.3 —— 修正会话日志分帧（重要）
+
+DSH 的读取器要求**第一个 zstd 帧解压后正好是一行 header + 一个换行**
+（`assertZstdHeaderFrame`）。1.3.2 及更早版本在改写 `cwd` 或从 `.jsonl` 还原时，
+把整份日志压成了**一个帧**，于是 DSH 报：
+
+```
+corrupt Zstandard session log: first frame is not exactly one header line
+```
+
+修复：
+
+- 新增 `encodeSessionLog()`：第一帧只放 header 行，其余事件按 64 KiB 分批成帧，与 DSH 自身的写入方式一致；
+- 还原（含 `targetCwd` 改写）与 Raw-block 兜底编码都走这套分帧；
+- 新增 `checkSessionLogFraming()`、`repairSessionLogs()`：
+  - 设置页新增「修复会话日志」区块（检查 / 检查并修复）；
+  - 命令 `/pack repair [--dry-run]`；
+  - 路由 `POST /api/session.repair`；
+  - CLI `dsh-session-pack repair [--dry-run]`。
+  修复为原子替换，内容逐字节不变，只会重新分帧；已合规的会话不会被改动。

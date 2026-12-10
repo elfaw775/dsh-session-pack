@@ -27,6 +27,8 @@ window.__ModuleLoader__.load({
     const PACK_ALL_ROUTE = 'api/session.pack-all';
     /** 自检：Host 侧版本与路由状态。 */
     const INFO_ROUTE = 'api/session.pack-info';
+    /** 修复历史版本写坏的会话日志。 */
+    const REPAIR_ROUTE = 'api/session.repair';
     /** 本 bundle 的版本，用于和 Host 对比。 */
     const CLIENT_VERSION = '1.3.2';
     /** 超过这个体积就不在 JS 里缓冲，改交浏览器下载管理器。 */
@@ -244,6 +246,30 @@ window.__ModuleLoader__.load({
         const [includeJsonl, setIncludeJsonl] = React.useState(false);
         const [exportState, setExportState] = React.useState({ kind: 'idle', text: null });
         const [hostInfo, setHostInfo] = React.useState({ kind: 'loading' });
+        const [repairState, setRepairState] = React.useState({ kind: 'idle', text: null });
+
+        const repairLogs = async (dryRun) => {
+          setRepairState({ kind: 'busy', text: dryRun ? '正在检查…' : '正在修复…' });
+          try {
+            const response = await fetch(REPAIR_ROUTE, {
+              method: 'POST',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ dryRun }),
+            });
+            const payload = await response.json().catch(() => null);
+            if (!response.ok || !payload?.ok) throw new Error(payload?.error ?? `HTTP ${response.status}`);
+            const head = `扫描 ${payload.scanned} 个会话：损坏 ${payload.broken} 个，${payload.dryRun ? '可修复' : '已修复'} ${payload.repaired} 个${payload.failed ? `，失败 ${payload.failed} 个` : ''}`;
+            setRepairState({
+              kind: payload.failed ? 'error' : 'done',
+              text: head,
+              detail: payload.details?.length ? payload.details.join('\n') : null,
+            });
+          } catch (error) {
+            setRepairState({ kind: 'error', text: explain(messageOf(error)) });
+          }
+        };
 
         React.useEffect(() => {
           let alive = true;
@@ -438,6 +464,26 @@ window.__ModuleLoader__.load({
             { className: 'dsp-tab-hint' },
             '跨机器导入务必填写：包内记录的是原机器的目录，本机不存在时要么无法创建、要么会话不归组。填了就会把会话改挂到这个目录。',
           ),
+          h('h3', { className: 'dsp-tab-title' }, '修复会话日志'),
+          h(
+            'p',
+            { className: 'dsp-tab-hint' },
+            '早期版本（≤1.3.2）导入时会话日志被压成单帧，DSH 会报「first frame is not exactly one header line」。这里按 DSH 规则重新分帧，内容不变。',
+          ),
+          h(
+            'div',
+            { className: 'dsp-tab-row' },
+            h('button', { type: 'button', className: 'dsp-btn dsp-btn-primary', disabled: repairState.kind === 'busy', onClick: () => repairLogs(false) }, '检查并修复'),
+            h('button', { type: 'button', className: 'dsp-btn', disabled: repairState.kind === 'busy', onClick: () => repairLogs(true) }, '只检查'),
+          ),
+          repairState.kind === 'idle'
+            ? null
+            : h(
+                'div',
+                { className: repairState.kind === 'error' ? 'dsp-result dsp-result-error' : 'dsp-result' },
+                repairState.text,
+                repairState.detail ? h('pre', { className: 'dsp-detail' }, repairState.detail) : null,
+              ),
           busy || state.kind === 'error' || state.kind === 'done'
             ? h(
                 'div',

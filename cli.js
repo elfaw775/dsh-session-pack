@@ -7,10 +7,11 @@
  *   dsh-session-pack restore <zip> [--dsh-home <目录>] [--overwrite] [--dry-run]
  *   dsh-session-pack peek <zip>
  *   dsh-session-pack list [--out <目录>]
+  dsh-session-pack repair [--dsh-home <DSH目录>] [--dry-run]   # 修复历史版本写坏的日志
  */
 import os from 'node:os';
 import path from 'node:path';
-import { pack, restore, listZips, listRestorable, fmtBytes, resolveDshHome } from './engine.js';
+import { pack, restore, listZips, listRestorable, fmtBytes, resolveDshHome, repairSessionLogs } from './engine.js';
 
 function parse(argv) {
   const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-cwd']);
@@ -37,6 +38,7 @@ const USAGE = `dsh-session-pack —— 把 DSH 会话打包成 ZIP，或从 ZIP 
                             [--overwrite] [--dry-run]
   dsh-session-pack peek <zip>
   dsh-session-pack list [--out <目录>]
+  dsh-session-pack repair [--dsh-home <DSH目录>] [--dry-run]   # 修复历史版本写坏的日志
 
 默认 DSH 目录：$DSH_HOME，未设置则 ~/.dsh
 默认输出目录：~/Downloads/dsh-session-pack
@@ -106,6 +108,16 @@ async function main() {
       process.stdout.write(`扫描到 ${info.sessions.length} 个会话日志\n`);
       for (const s of info.sessions.slice(0, 20)) process.stdout.write(`  • ${s.file} → ${s.id ?? '?'}\n`);
     }
+    return 0;
+  }
+
+  if (cmd === 'repair') {
+    const report = repairSessionLogs({ dshHome, dryRun: cli.flags.has('--dry-run') });
+    process.stdout.write(
+      `${report.dryRun ? '（演练）' : ''}扫描 ${report.scanned} 个会话：损坏 ${report.broken.length}，修复 ${report.repaired.length}，失败 ${report.failed.length}\n`,
+    );
+    for (const b of report.broken.slice(0, 10)) process.stdout.write(`  · ${b.id} — ${b.reason}\n`);
+    for (const f of report.failed.slice(0, 10)) process.stdout.write(`  · 失败 ${f.id} — ${f.reason}\n`);
     return 0;
   }
 
