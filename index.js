@@ -1,0 +1,557 @@
+/**
+ * dsh-session-pack —— DSH 会话打包 / 还原插件（Host 半边）
+ *
+ * /pack               打包当前会话
+ * /pack all           打包全部会话
+ * /pack workspace     打包当前工作区的会话
+ * /pack <id前缀>      打包指定会话
+ * /pack list          列出已生成的压缩包
+ * /pack peek <zip>    查看压缩包内容（不写入）
+ * /pack restore <zip> 从压缩包还原会话（可选 --overwrite / --dry-run）
+ *
+ * 同时注册模型工具 pack_sessions / restore_sessions，与斜杠命令共用同一套实现。
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { spawn } from 'node:child_process';
+import z from '@deepseek-ai/schemastery';
+import { defineTool } from '@deepseek-ai/dsh-tools';
+import { pack, restore, listZips, listRestorable, discoverSessions, readLog, projectKey, fmtBytes } from './engine.js';
+
+/** Cordis 插件名。 */
+export const name = 'session-pack';
+
+/** 需要的能力。 */
+export const inject = ['commands', 'tools'];
+
+const DEFAULT_OUT = path.join(os.homedir(), 'Downloads', 'dsh-session-pack');
+
+/** 浏览器下载用的 Host 路由；客户端用文档相对路径 `api/session.pack` 访问。 */
+export const PACK_ROUTE = '/api/session.pack';
+
+/** 导入（还原）用的 Host 路由；客户端设置页调用。 */
+export const UNPACK_ROUTE = '/api/session.unpack';
+
+/** 插件版本：直接读 manifest，避免自检里的版本号与 package.json 不同步。 */
+const PLUGIN_VERSION = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
+
+/** 可调参数（在 cordis.patch.yml 的 config 里覆盖）。 */
+export const Config = z.object({
+  outDir: z.string().default(DEFAULT_OUT),
+  includeMarkdown: z.boolean().default(true),
+  includeLog: z.boolean().default(true),
+  includeJsonl: z.boolean().default(false),
+  includeMedia: z.boolean().default(true),
+  revealInFinder: z.boolean().default(true),
+  createWorkspaceDirs: z.boolean().default(true),
+  compressionLevel: z.number().default(6),
+});
+
+/** 取当前会话标识；不同版本字段位置不同，逐个探测。 */
+function liveSessionId(agent) {
+  const candidates = [agent?.session?.id, agent?.sessionId, agent?.session?.sessionId];
+  for (const c of candidates) if (typeof c === 'string' && c.length) return c;
+  return null;
+}
+
+/** 最近活动的会话（无参 /pack 的兜底）。 */
+function latestSession(dshHome) {
+  const all = discoverSessions(dshHome);
+  return all.length ? all[all.length - 1] : null;
+}
+
+function sessionCwd(dshHome, id) {
+  const file = discoverSessions(dshHome).find((s) => s.id === id)?.file;
+  if (!file) return null;
+  try {
+    const head = readLog(file).records[0];
+    return head?.cwd ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function reveal(zipPath) {
+  const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
+  const args = process.platform === 'darwin' ? ['-R', zipPath] : process.platform === 'win32' ? ['/select,', zipPath] : [path.dirname(zipPath)];
+  try {
+    spawn(cmd, args, { detached: true, stdio: 'ignore' }).unref();
+  } catch {
+    /* 打不开就算了，路径已经回给用户 */
+  }
+}
+
+const ok = (text) => ({ kind: 'success', text });
+const fail = (text) => ({ kind: 'error', text });
+
+function summarizePack(r) {
+  return [
+    `已打包 ${r.sessions} 个会话（${r.records.toLocaleString()} 条记录，原始日志 ${fmtBytes(r.sourceBytes)}）`,
+    `压缩包：${r.zipPath}（${fmtBytes(r.bytes)}）`,
+    r.mediaCopied ? `附件：${r.mediaCopied} 个` : null,
+    r.truncated?.length ? `注意：${r.truncated.length} 个会话的对话稿被截断（保留了最新的部分，原始日志完整）` : null,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function summarizeRestore(r) {
+  const lines = [];
+  lines.push(r.dryRun ? `（演练，未写入）可还原 ${r.restored.length} 个会话` : `已还原 ${r.restored.length} 个会话`);
+  for (const s of r.restored.slice(0, 8)) lines.push(`  • ${s.id}${s.cwd ? `  →  ${s.cwd}` : ''}${s.replaced ? '（覆盖）' : ''}`);
+  if (r.restored.length > 8) lines.push(`  … 另外 ${r.restored.length - 8} 个`);
+  if (r.skipped.length) lines.push(`跳过 ${r.skipped.length} 个（目标已存在，加 --overwrite 覆盖）`);
+  if (r.failed.length) lines.push(`失败 ${r.failed.length} 个：${r.failed.map((f) => `${f.id}: ${f.reason}`).join('; ')}`);
+  if (r.attachments.copied || r.attachments.mismatched) {
+    lines.push(`附件：写入 ${r.attachments.copied} 个，已存在 ${r.attachments.skipped} 个${r.attachments.mismatched ? `，校验失败 ${r.attachments.mismatched} 个` : ''}`);
+  }
+  if (r.workspaces.length) lines.push(`工作区：${r.workspaces.join(', ')}`);
+  for (const w of r.warnings.slice(0, 4)) lines.push(`⚠️ ${w}`);
+  if (r.note) lines.push(r.note);
+  return lines.join('\n');
+}
+
+/** 运行时诊断信息，供 `/pack doctor` 自检使用。 */
+const diagnostics = { route: { connection: false, registered: false, injected: false, error: null }, startedAt: Date.now() };
+
+/**
+ * 取得 client-connection 服务。不同部署/版本暴露方式不同，这里逐个尝试，
+ * 任何一步失败都当作"该部署没有此能力"，而不是让插件整体激活失败。
+ * @param ctx - Host 插件上下文
+ * @returns 带 fetch.register 的 connection 服务，或 null
+ */
+function resolveConnection(ctx) {
+  const attempts = [() => (typeof ctx?.get === 'function' ? ctx.get('connection') : null), () => Reflect.get(ctx, 'connection')];
+  for (const attempt of attempts) {
+    try {
+      const candidate = attempt();
+      if (candidate && typeof candidate.fetch?.register === 'function') return candidate;
+    } catch {
+      /* 服务未挂载：继续尝试下一种取值方式 */
+    }
+  }
+  return null;
+}
+
+export function apply(ctx, config = {}) {
+  const cfg = { ...Config({}), ...config };
+  const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+  const active = new Set();
+
+  const track = (promise) => {
+    active.add(promise);
+    const retire = () => active.delete(promise);
+    promise.then(retire, retire);
+    return promise;
+  };
+
+  async function runPack({ sessionIds, workspace, includeJsonl, includeMedia, outDir, name: zipName }) {
+    const r = pack({
+      dshHome,
+      sessionIds,
+      workspace,
+      outDir: outDir ?? cfg.outDir,
+      includeMarkdown: cfg.includeMarkdown,
+      includeLog: cfg.includeLog,
+      includeJsonl: includeJsonl ?? cfg.includeJsonl,
+      includeMedia: includeMedia ?? cfg.includeMedia,
+      compressionLevel: cfg.compressionLevel,
+      name: zipName,
+    });
+    if (cfg.revealInFinder) reveal(r.zipPath);
+    return r;
+  }
+
+  async function runRestore({ zipPath, overwrite, dryRun }) {
+    return restore({ zipPath, dshHome, overwrite, dryRun, createWorkspaceDirs: cfg.createWorkspaceDirs });
+  }
+
+  // ---------------------------------------------------------------- /pack
+  ctx.effect(
+    () =>
+      ctx.commands.register({
+        name: 'pack',
+        description: '打包会话为 ZIP（方便上传），或从 ZIP 还原会话',
+        input: { hint: '[all|workspace|<会话id>|list|peek <zip>|restore <zip>]' },
+        handler: (invocation) => track(handleCommand(invocation, { dshHome, cfg, runPack, runRestore })),
+      }),
+    'session-pack: command',
+  );
+
+  // ---------------------------------------------------------------- tools
+  ctx.tools.register(
+    defineTool({
+      name: 'pack_sessions',
+      description:
+        'Package DSH session logs into one ZIP for upload. The archive contains, per session, a readable transcript.md, the lossless original session.v4.jsonl.zstd, meta.json, plus referenced images under media/, and index.md/index.json at the root. Use scope "session" with a sessionId prefix, "workspace" for the current workspace, or "all" for every session.',
+      parameters: {
+        scope: { type: 'string', enum: ['session', 'workspace', 'all'], required: true, description: 'What to package.' },
+        sessionId: { type: 'string', description: 'Session id or unique id prefix; required for scope=session.' },
+        workspacePath: { type: 'string', description: 'Workspace directory for scope=workspace; defaults to the most recently active session\'s cwd.' },
+        includeJsonl: { type: 'boolean', description: 'Also include decompressed session JSONL inside the ZIP (about 4x the original size).' },
+        includeMedia: { type: 'boolean', description: 'Include referenced images/attachments. Defaults to true.' },
+        outDir: { type: 'string', description: 'Output directory; defaults to ~/Downloads/dsh-session-pack.' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            zipPath: { type: 'string', required: true },
+            bytes: { type: 'number', required: true },
+            sessions: { type: 'number', required: true },
+            records: { type: 'number', required: true },
+            mediaCopied: { type: 'number' },
+            sourceBytes: { type: 'number' },
+            titles: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        render: (_args, value) => [{ type: 'text', text: `打包完成：${value.sessions} 个会话 → ${value.zipPath}（${value.bytes} bytes）` }],
+      },
+      execute: async (args) => {
+        const scope = args.scope;
+        let sessionIds;
+        let workspace;
+        if (scope === 'session') {
+          if (!args.sessionId) throw new Error('scope=session 需要 sessionId');
+          const matches = matchSessions(dshHome, args.sessionId);
+          if (!matches.length) throw new Error(`找不到会话：${args.sessionId}`);
+          sessionIds = matches.map((m) => m.id);
+        } else if (scope === 'workspace') {
+          const cwd = args.workspacePath ?? sessionCwd(dshHome, latestSession(dshHome)?.id) ?? null;
+          if (!cwd) throw new Error('无法确定工作区，请传 workspacePath');
+          workspace = projectKey(cwd);
+        }
+        const r = await runPack({ sessionIds, workspace, includeJsonl: args.includeJsonl, includeMedia: args.includeMedia, outDir: args.outDir });
+        return {
+          zipPath: r.zipPath,
+          bytes: r.bytes,
+          sessions: r.sessions,
+          records: r.records,
+          mediaCopied: r.mediaCopied,
+          sourceBytes: r.sourceBytes,
+          titles: (r.titles ?? []).slice(0, 20),
+        };
+      },
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: 'pack_diagnostics',
+      description:
+        'Report whether the session-pack plugin registered its browser routes and where it writes files: plugin version, DSH home, output directory, whether the connection service was found, whether /api/session.pack and /api/session.unpack are registered, and the session count. Use it to diagnose a GUI button that does nothing.',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+      },
+      execute: async () => ({
+        version: PLUGIN_VERSION,
+        dshHome,
+        outDir: cfg.outDir,
+        connection: diagnostics.route.connection ? 'available' : 'missing',
+        injectRan: diagnostics.route.injected,
+        routes: { [PACK_ROUTE]: diagnostics.route.registered, [UNPACK_ROUTE]: diagnostics.route.registered },
+        routeError: diagnostics.route.error,
+        clientBundle: fs.existsSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'client.js')),
+        sessions: discoverSessions(dshHome).length,
+        platform: process.platform,
+      }),
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: 'restore_sessions',
+      description:
+        'Restore DSH sessions from a ZIP produced by pack_sessions (or by the built-in /export). Writes session logs back into $DSH_HOME/sessions with DSH\'s own path derivation, restores referenced images into the attachment store, and reports conflicts. Existing sessions are skipped unless overwrite is true.',
+      parameters: {
+        zipPath: { type: 'string', required: true, description: 'Absolute path to the ZIP.' },
+        overwrite: { type: 'boolean', description: 'Replace sessions that already exist locally.' },
+        dryRun: { type: 'boolean', description: 'Report what would happen without writing.' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            restored: { type: 'number', required: true },
+            skipped: { type: 'number', required: true },
+            failed: { type: 'number', required: true },
+            attachmentsCopied: { type: 'number' },
+            workspaces: { type: 'array', items: { type: 'string' } },
+            details: { type: 'string' },
+          },
+        },
+        render: (_args, value) => [{ type: 'text', text: value.details }],
+      },
+      execute: async (args) => {
+        const r = await runRestore({ zipPath: args.zipPath, overwrite: args.overwrite, dryRun: args.dryRun });
+        return {
+          restored: r.restored.length,
+          skipped: r.skipped.length,
+          failed: r.failed.length,
+          attachmentsCopied: r.attachments.copied,
+          workspaces: r.workspaces,
+          details: summarizeRestore(r),
+        };
+      },
+    }),
+  );
+
+  // ---------------------------------------------------------------- 浏览器下载路由
+  // 客户端菜单项点击后先 HEAD 预检，再由浏览器下载管理器取 GET。
+  // `connection` 只在 Web/Desktop 部署里存在，其它部署只是没有这个入口。
+  const routeState = diagnostics.route;
+  /** 真正挂载两条路由；connection 就绪后才会被调用。 */
+  const registerRoutes = (scope) => {
+    const connection = scope?.connection ?? resolveConnection(scope ?? ctx);
+    if (!connection) {
+      routeState.error = 'connection 未就绪';
+      return;
+    }
+    routeState.connection = true;
+    connection.fetch.register({
+      path: PACK_ROUTE,
+      methods: ['GET', 'HEAD'],
+      requestBody: 'buffered',
+      fetch: async (request) => packHttpResponse(request, { cfg, dshHome }),
+    });
+    connection.fetch.register({
+      path: UNPACK_ROUTE,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => unpackHttpResponse(request, { cfg, dshHome }),
+    });
+    routeState.registered = true;
+    routeState.error = null;
+  };
+
+  // connection 属于 Web/Desktop 部署的服务；apply 执行时它可能还没就绪，
+  // 因此用 ctx.inject 等它就绪后再注册，而不是在 apply 时一次性取值。
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.effect(
+        () =>
+          ctx.inject(['connection'], (scoped) => {
+            routeState.injected = true;
+            try {
+              registerRoutes(scoped);
+            } catch (error) {
+              routeState.error = error instanceof Error ? error.message : String(error);
+            }
+          }),
+        'session-pack: routes',
+      );
+    } else {
+      registerRoutes(ctx);
+    }
+  } catch (error) {
+    routeState.error = error instanceof Error ? error.message : String(error);
+  }
+
+  // 插件卸载时等待在跑的任务收敛
+  ctx.effect(() => () => Promise.allSettled([...active]));
+}
+
+/**
+ * 导入会话：接受 JSON `{ zipPath, overwrite }`（Host 本机路径），
+ * 或直接把 ZIP 字节作为请求体上传。两种方式共用同一个 restore 实现。
+ * @param request - Fetch Request
+ * @param deps - 插件配置与 DSH 数据目录
+ * @returns 描述还原结果的 JSON Response
+ */
+async function unpackHttpResponse(request, { cfg, dshHome }) {
+  const json = (body, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
+  const summarize = (r) => ({
+    ok: r.failed.length === 0 || r.restored.length > 0,
+    restored: r.restored.length,
+    skipped: r.skipped.length,
+    failed: r.failed.length,
+    attachments: r.attachments.copied,
+    workspaces: r.workspaces,
+    detail: summarizeRestore(r),
+    items: r.restored.slice(0, 50).map((x) => ({ id: x.id, cwd: x.cwd, replaced: x.replaced })),
+  });
+
+  const contentType = request.headers.get('content-type') ?? '';
+  try {
+    if (contentType.includes('application/json')) {
+      const body = await request.json().catch(() => null);
+      if (!body?.zipPath) return json({ ok: false, error: '缺少 zipPath' }, 400);
+      const r = await restore({
+        zipPath: body.zipPath,
+        dshHome,
+        overwrite: body.overwrite === true,
+        dryRun: body.dryRun === true,
+        createWorkspaceDirs: cfg.createWorkspaceDirs,
+      });
+      return json(summarize(r));
+    }
+    // 二进制上传：先落盘再还原，避免把整包留在内存里
+    const bytes = Buffer.from(await request.arrayBuffer());
+    if (!bytes.length) return json({ ok: false, error: '请求体为空' }, 400);
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-unpack-'));
+    const file = path.join(work, 'upload.zip');
+    const overwrite = new URL(request.url).searchParams.get('overwrite') === '1';
+    try {
+      fs.writeFileSync(file, bytes);
+      const r = await restore({ zipPath: file, dshHome, overwrite, createWorkspaceDirs: cfg.createWorkspaceDirs });
+      return json(summarize(r));
+    } finally {
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+  } catch (error) {
+    return json({ ok: false, error: error instanceof Error ? error.message : String(error) }, 500);
+  }
+}
+
+/**
+ * 把一个会话打成 ZIP 并以流的形式返回给浏览器。
+ * 产物写在临时目录，流结束后清理；HEAD 只回报是否可用，不产生包体。
+ * @param request - Fetch Request
+ * @param deps - 插件配置与 DSH 数据目录
+ * @returns Fetch Response
+ */
+async function packHttpResponse(request, { cfg, dshHome }) {
+  const url = new URL(request.url);
+  const sessionId = url.searchParams.get('sessionId');
+  if (!sessionId) return new Response('missing sessionId query parameter', { status: 400 });
+  if (!/^[A-Za-z0-9._-]+$/.test(sessionId)) return new Response('invalid sessionId', { status: 400 });
+
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pack-route-'));
+  const cleanup = () => fs.rmSync(work, { recursive: true, force: true });
+  try {
+    const result = pack({
+      dshHome,
+      sessionIds: [sessionId],
+      outDir: work,
+      includeMarkdown: cfg.includeMarkdown,
+      includeLog: cfg.includeLog,
+      includeJsonl: false,
+      includeMedia: cfg.includeMedia,
+      compressionLevel: cfg.compressionLevel,
+      name: 'session',
+    });
+    const filename = `dsh-session-${sessionId.replace(/[^A-Za-z0-9_-]/g, '_')}.zip`;
+    const headers = {
+      'content-type': 'application/zip',
+      'content-length': String(fs.statSync(result.zipPath).size),
+      'content-disposition': `attachment; filename="${filename}"`,
+      'cache-control': 'no-store',
+    };
+    if (request.method === 'HEAD') {
+      cleanup();
+      return new Response(null, { status: 200, headers });
+    }
+    const stream = fs.createReadStream(result.zipPath);
+    stream.on('close', cleanup);
+    stream.on('error', cleanup);
+    return new Response(Readable.toWeb(stream), { status: 200, headers });
+  } catch (error) {
+    cleanup();
+    return new Response(`pack failed: ${error instanceof Error ? error.message : String(error)}`, { status: 500 });
+  }
+}
+
+function matchSessions(dshHome, needle) {
+  const all = discoverSessions(dshHome);
+  const exact = all.filter((s) => s.id === needle);
+  if (exact.length) return exact;
+  const prefixed = all.filter((s) => s.id.startsWith(needle) || s.id.startsWith(`session-${needle}`));
+  if (prefixed.length) return prefixed;
+  return all.filter((s) => s.slug.includes(needle));
+}
+
+async function handleCommand(invocation, { dshHome, cfg, runPack, runRestore }) {
+  const raw = typeof invocation?.rawInput === 'string' ? invocation.rawInput : '';
+  const args = raw.trim().split(/\s+/).filter(Boolean);
+  const flags = new Set(args.filter((a) => a.startsWith('--')));
+  const words = args.filter((a) => !a.startsWith('--'));
+  const sub = (words[0] ?? '').toLowerCase();
+
+  try {
+    if (sub === 'doctor') {
+      const route = diagnostics.route;
+      const clientPath = path.join(path.dirname(new URL(import.meta.url).pathname), 'client.js');
+      const lines = [
+        '会话打包插件自检',
+        `  插件版本: ${PLUGIN_VERSION}`,
+        `  DSH_HOME: ${dshHome}`,
+        `  输出目录: ${cfg.outDir}`,
+        `  connection 服务: ${route.connection ? '可用' : '未找到'}`,
+        `  下载路由 ${PACK_ROUTE}: ${route.registered ? '已注册' : '未注册'}${route.error ? `（${route.error}）` : ''}`,
+        `  导入路由 ${UNPACK_ROUTE}: ${route.registered ? '已注册' : '未注册'}`,
+        `  客户端 bundle: ${fs.existsSync(clientPath) ? clientPath : '缺失'}`,
+        `  会话数: ${discoverSessions(dshHome).length}`,
+      ];
+      return ok(lines.join('\n'));
+    }
+
+    if (sub === 'list') {
+      const zips = listZips(cfg.outDir);
+      if (!zips.length) return ok(`目录里还没有压缩包：${cfg.outDir}`);
+      const lines = zips.slice(0, 20).map((z) => `• ${z.name}（${fmtBytes(z.bytes)}）${new Date(z.mtime).toISOString().slice(0, 16).replace('T', ' ')}`);
+      return ok([`${cfg.outDir} 下 ${zips.length} 个压缩包：`, ...lines].join('\n'));
+    }
+
+    if (sub === 'peek') {
+      const target = words[1];
+      if (!target) return fail('用法：/pack peek <压缩包路径>');
+      const info = await listRestorable(target);
+      if (info.source === 'index.json') {
+        return ok(
+          [
+            `${target}`,
+            `会话 ${info.sessions.length} 个，生成于 ${info.generatedAt ?? '-'}`,
+            ...info.sessions.slice(0, 10).map((s) => `• ${s.title ?? '(无标题)'}  ${s.records ?? '?'} 条  ${s.cwd ?? ''}`),
+            info.sessions.length > 10 ? `… 另外 ${info.sessions.length - 10} 个` : null,
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        );
+      }
+      return ok(`扫描到 ${info.sessions.length} 个会话日志：\n` + info.sessions.slice(0, 10).map((s) => `• ${s.file} → ${s.id ?? '?'}`).join('\n'));
+    }
+
+    if (sub === 'restore' || sub === 'unpack' || sub === 'import') {
+      const target = words[1];
+      if (!target) return fail('用法：/pack restore <压缩包路径> [--overwrite] [--dry-run]');
+      const r = await runRestore({ zipPath: target, overwrite: flags.has('--overwrite'), dryRun: flags.has('--dry-run') });
+      return r.failed.length && !r.restored.length ? fail(summarizeRestore(r)) : ok(summarizeRestore(r));
+    }
+
+    // ---- 打包
+    const includeJsonl = flags.has('--raw') || flags.has('--jsonl') ? true : undefined;
+    const includeMedia = flags.has('--no-media') ? false : undefined;
+
+    if (sub === 'all') {
+      const r = await runPack({ includeJsonl, includeMedia });
+      return ok(summarizePack(r));
+    }
+    if (sub === 'workspace' || sub === 'ws') {
+      const liveId = liveSessionId(invocation?.agent);
+      const refId = liveId ?? latestSession(dshHome)?.id ?? null;
+      const cwd = refId ? sessionCwd(dshHome, refId) : null;
+      const r = await runPack({ workspace: cwd ? projectKey(cwd) : undefined, includeJsonl, includeMedia });
+      return ok(`${cwd ? `工作区 ${cwd}\n` : ''}${summarizePack(r)}`);
+    }
+    if (sub) {
+      const matches = matchSessions(dshHome, words[0]);
+      if (!matches.length) return fail(`没有匹配的会话：${words[0]}（可用 /pack list 查看压缩包，或 /pack all）`);
+      const r = await runPack({ sessionIds: matches.map((m) => m.id), includeJsonl, includeMedia });
+      return ok(summarizePack(r));
+    }
+
+    const liveId = liveSessionId(invocation?.agent) ?? latestSession(dshHome)?.id ?? null;
+    if (!liveId) return fail('没有找到可打包的会话');
+    const r = await runPack({ sessionIds: [liveId], includeJsonl, includeMedia });
+    return ok(summarizePack(r));
+  } catch (error) {
+    return fail(`打包失败：${error instanceof Error ? error.message : String(error)}`);
+  }
+}

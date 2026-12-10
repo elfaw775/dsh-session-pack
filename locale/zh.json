@@ -1,0 +1,4 @@
+{
+  "title": "会话打包",
+  "description": "用 /pack 把会话打包成 ZIP 便于上传，也能从 ZIP 还原会话与工作区。"
+}

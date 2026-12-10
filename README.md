@@ -1,0 +1,203 @@
+# dsh-session-pack
+
+DSH 插件：**把会话打包成 ZIP 方便上传，也能从 ZIP 还原会话与工作区**。
+
+斜杠命令 `/pack` + 两个模型工具（`pack_sessions` / `restore_sessions`），共用同一套实现。
+
+## 与内置导出的关系
+
+DSH 自带单会话导出：会话头部「Download session log」菜单项和 `/export` 命令，浏览器直接下载
+`dsh-session-<id>.zip`（会话 + 子会话 + 附件）。**本插件补的是批量与还原**：
+
+| 能力 | 内置 `/export` | 本插件 `/pack` |
+| --- | --- | --- |
+| 单会话打包 | ✅ 浏览器下载 | ✅ 写到磁盘（Finder 定位） |
+| 多会话 / 整个工作区 / 全部会话 → 一个包 | ❌ | ✅ |
+| 可读对话稿 `transcript.md` | ❌ | ✅ |
+| 从 ZIP 还原会话 + 附件 | ❌ | ✅ |
+| 模型可调用（工具） | ❌ | ✅ |
+
+## 命令
+
+```
+/pack                     打包当前会话
+/pack all                 打包全部会话（一个 ZIP）
+/pack workspace           打包当前工作区的会话
+/pack <会话id前缀>         打包指定会话
+/pack list                列出已生成的压缩包
+/pack peek <zip>          查看压缩包内容（只读）
+/pack restore <zip>       从压缩包还原
+/pack restore <zip> --dry-run     只看会写什么
+/pack restore <zip> --overwrite   覆盖已存在的会话
+```
+
+共用开关：`--raw`（额外放入解压后的 JSONL，约原件 4 倍体积）、`--no-media`（不含图片）。
+
+打包完成后会在 Finder 中选中该 ZIP（`revealInFinder`，可关）。
+
+## ZIP 结构
+
+```
+dsh-pack-<范围>-<时间戳>.zip
+├── index.md / index.json                 # 总索引（含 token、附件、校验和）
+├── <工作区slug>/<session-id>/
+│   ├── transcript.md                     # 可读对话稿（思考过程、工具调用折叠）
+│   ├── session.v4.jsonl.zstd             # 原始日志，逐字节无损
+│   ├── session.v4.jsonl                  # 仅 --raw
+│   └── meta.json                         # 模型、token、沙箱策略、附件清单
+├── media/<sha256>.<ext>                  # 附件（内容寻址，可回填）
+└── files/...                             # 内置导出写入的普通文件附件
+```
+
+## 还原
+
+`/pack restore <zip>` 会把会话日志写回 `$DSH_HOME/sessions`：
+
+- 目标路径按 **DSH JSONL 后端自己的算法**推导（`projectKey(cwd)` + `encodeSegment(id)`），
+  不是猜的：`sessions/--Users-xxx-projects-foo--/session-<uuid>/session.vN.jsonl.zstd`。
+  已用真实会话做过字节级往返验证（sha256 一致）。
+- 附件按 sha256 回填到 `attachments/v1/objects/<前2位>/<hash>`，写入前逐个校验摘要。
+- 已存在的会话默认**跳过**，加 `--overwrite` 才覆盖（不要在会话仍打开时覆盖它）。
+- 工作区目录缺失时默认创建（`createWorkspaceDirs`）。DSH 下次启动会按会话的 `cwd`
+  自动把它们归组到对应工作区——不需要改 `storages/workspace.json`。
+- 兼容两种包：本插件生成的（有 `index.json`）、内置 `/export` 生成的（只有
+  `session.vN.jsonl`，会重新压成 zstd）。
+
+## 安装位置与卸载
+
+已装进 desktop profile：
+
+```
+~/.dsh/profiles/desktop/node_modules/dsh-session-pack/    # 插件本体（index.js / engine.js / zip.js）
+~/.dsh/profiles/desktop/cordis.patch.yml                  # 末尾追加了一条 insert 行
+```
+
+卸载：删掉上面目录，并从 `cordis.patch.yml` 删掉末尾的 `- insert: ... session-pack` 块，
+重启桌面端即可。安装前的备份在 `cordis.patch.yml.bak-session-pack-<时间戳>`。
+
+## 配置
+
+在 `~/.dsh/profiles/desktop/cordis.patch.yml` 的 insert 行里加 `config`：
+
+```yaml
+- insert:
+    - id: session-pack
+      name: 'dsh-session-pack'
+      config:
+        outDir: ~/Downloads/dsh-session-pack
+        includeMarkdown: true
+        includeLog: true
+        includeJsonl: false
+        includeMedia: true
+        revealInFinder: true
+        createWorkspaceDirs: true
+        compressionLevel: 6
+```
+
+## 依赖与限制
+
+- **零外部依赖**：ZIP 读写是自带的纯 JS 实现（`zip.js`，用 `node:zlib` 的 raw DEFLATE +
+  自算 CRC32），不再调用系统 `zip`/`unzip`/`ditto`，Windows 上同样可用。
+  产出的包经 Info-ZIP `unzip -t` 校验通过，也能读外部工具生成的普通 ZIP（含 UTF-8 文件名）。
+- 读取采用随机访问（只读需要的区间）；解压逐条流式写盘并边解边校验 CRC，
+  不会把整个包读进内存。
+- 打包峰值内存约等于「最大单个会话的解析结果」，在 2.4 万条记录的会话上实测约
+  1.5 GB RSS；平时几百 KB～几 MB 的会话只有几十 MB。
+- 暂不支持 ZIP64（单条 ≥ 4 GiB 或条目 > 65535）、加密、分卷，遇到会明确报错。
+- 正在运行的会话是边写边追加的：读取时会容忍末尾半帧，但**最后几条事件可能不在包里**；
+  需要严格完整时先等这一轮结束再打包。
+- 还原只回写会话日志与附件，不动 `storages/`、`settings`、凭据；不认识的包内文件会忽略。
+- 打包是只读操作，不会修改任何会话数据。
+
+## 命令行自测（不经过 DSH）
+
+`engine.js` 可独立运行，用来验证安装副本本身：
+
+```bash
+NODE=~/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node
+cd ~/.dsh/profiles/desktop/node_modules/dsh-session-pack
+
+$NODE engine.js selftest <会话id> --out /tmp/try      # 打包指定会话
+$NODE engine.js selftest --out /tmp/try --workspace sidebar   # 打包一个工作区
+$NODE engine.js peek   /tmp/try/xxx.zip               # 看包内容
+$NODE engine.js restore /tmp/try/xxx.zip --dsh-home /tmp/fake  # 还原到假目录
+$NODE engine.js restore /tmp/try/xxx.zip --dsh-home /tmp/fake --overwrite --dry-run
+```
+
+## 已验证
+
+- 纯 JS 写出的包：Info-ZIP `unzip -t` 全条目通过；
+- 纯 JS 读取器：能读系统 `zip` 生成的包（含 UTF-8 文件名）；
+- 往返：51 个会话 / 565 个附件包 → 还原 → 51 个 `.jsonl.zstd` 与原文件 **sha256 全部一致**；
+- 还原兼容内置 `/export` 的包（只有 `session.vN.jsonl` 时重压为 zstd）；
+- 冲突/演练/覆盖三条分支均有测试覆盖。
+
+## 发布到 npm
+
+包已做成可发布状态（`bin` 提供 `dsh-session-pack` CLI，`files` 只含运行所需文件）。
+公开 registry 需要先登录一次：
+
+```bash
+export PATH=~/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin:$PATH
+cd tools/dsh-session-pack
+pnpm login --registry https://registry.npmjs.org/          # 或者用 token：
+pnpm config set //registry.npmjs.org/:_authToken=npm_xxx
+pnpm publish --registry https://registry.npmjs.org/ --no-git-checks --access public
+```
+
+发布后，任何装了 DSH 的机器上：
+
+```bash
+dsh plugin --profile desktop add dsh-session-pack     # 装进 profile
+# 首次还需在 profile 的 cordis.patch.yml 里启用：
+# - insert:
+#     - id: session-pack
+#       name: 'dsh-session-pack'
+```
+
+不发布也能用：`pnpm pack` 生成 `.tgz`，`dsh plugin add ./dsh-session-pack-1.0.0.tgz` 即可安装；
+CLI 也可直接 `npx dsh-session-pack pack --all --out ~/Downloads/sessions`。
+
+## GUI 按钮（1.1.0+）
+
+插件带客户端半边 `client.js`，在侧边栏每个会话行的 `⋯` 菜单里加一行 **「导出会话 ZIP」**：
+
+- 点击 → 客户端先向 Host 发 `HEAD /api/session.pack?sessionId=<id>` 预检；
+- 预检通过 → 交给浏览器下载管理器取 `GET` 同一地址，直接下载 `dsh-session-<id>.zip`（不在 JS 里缓冲包体，与内置会话导出同一套路）；
+- 失败 → 该行就地变红显示「导出失败：<原因>」，不弹窗。
+
+Host 侧新增的路由注册在 `connection.fetch` 上，只在 Web / Desktop 部署存在；命令行部署只用 `/pack` 与工具。
+
+样式没有 import `@deepseek-ai/dsh-client-ui-primitives`，而是抄了宿主 MenuItemButton 的尺寸与 `--dsw-alias-*` token（类名加 `dsp-` 前缀），所以宿主换主题时会跟着变。
+
+> **注意**：新增或修改 `dsh.client` 之后必须重启一次桌面端——客户端 bundle 清单只在 Host 启动时扫描。
+
+## 设置页「会话导入」tab（1.2.0+）
+
+设置 → **插件** → 多出一个 **「会话导入」** tab（注册在 `settings.plugins.tab`），两种导入方式：
+
+1. **选择 ZIP 文件导入** —— 文件选择器读取本地 ZIP，作为二进制 `POST /api/session.unpack` 上传（上限受 Host 的 `maxRequestBodyBytes` 约束，默认 300 MB）；
+2. **从路径导入** —— 直接填 Host 本机路径（`~/Downloads/dsh-session-xxx.zip`），以 JSON 提交，不经过上传，适合大包。
+
+旁边有「覆盖已存在会话」开关，会同时作用于两种方式（上传走 `?overwrite=1`，路径走请求体字段）。
+
+结果行会显示「还原 N 个 / 跳过 N 个 / 失败 N 个 / 附件 N 个」，并折叠展示每个会话的还原明细（含目标工作区）。失败原因就地红字显示。
+
+还原后会话落在 `$DSH_HOME/sessions/<工作区slug>/<session-id>/`，附件按 sha256 回填；DSH 下次启动按会话的 `cwd` 归组到对应工作区。
+
+### 自检
+
+输入框敲 `/pack doctor` 会输出插件版本、connection 服务是否可用、两个路由是否注册、客户端 bundle 是否存在、会话数——排查"按钮没反应"先看这个。
+
+## 排障（1.2.2+）
+
+- Host 侧路由改成 `ctx.inject(['connection'], …)` 惰性注册：`apply()` 早于 connection 就绪时不再永久放弃。
+- 客户端声明 `inject: ['slots', 'remote']`，导出失败时可以回退到 Host 的 `/pack` 命令（ZIP 落到本机 + Finder 选中）。
+- 新工具 `pack_diagnostics`（模型可调用）与 `/pack doctor`（人工可调用）输出同一份诊断：connection 是否可用、两条路由是否注册、客户端 bundle 是否存在。
+- 客户端错误文案会同时给出「下载路由 HTTP 状态」和「命令回退失败原因」，便于一次定位。
+
+## 1.2.3
+
+- 导入支持**已解压的目录**：`restore` 既接受 `.zip`，也接受解压后的包目录（目录直接就地读取，不再报 `EISDIR`）。
+- `/pack doctor` 与 `pack_diagnostics` 的版本号改为从 `package.json` 读取，不再有硬编码常量漂移。
+- 从导出件还原的字节级验证：ZIP 与解压目录两条路径产出完全相同的 `session.v4.jsonl.zstd`。

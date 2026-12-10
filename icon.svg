@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Session Pack">
+  <rect x="6" y="10" width="52" height="44" rx="8" fill="none" stroke="currentColor" stroke-width="4"/>
+  <path d="M22 26h20M22 34h20M22 42h12" stroke="currentColor" stroke-width="4" stroke-linecap="round"/>
+  <path d="M44 40l8 6-8 6z" fill="currentColor"/>
+</svg>

@@ -1,0 +1,357 @@
+/**
+ * dsh-session-pack —— 客户端半边：会话菜单里的一键导出按钮。
+ *
+ * 加载协议：`window.__ModuleLoader__.load({ id, factory })`，factory 里用 require('react')
+ * 取宿主 React，返回 { inject, apply }。
+ *
+ * 点击流程（两条路，按可靠性降级）：
+ *   1. 直接 GET `api/session.pack?sessionId=…` → 拿到 ZIP → 以 Blob 保存。
+ *      用 Blob 而不是 `<a download href=…>`：桌面端页面跑在自定义 scheme 下，
+ *      相对 URL + download 属性未必触发下载管理器。
+ *   2. 该路由不可用（404/401，例如 Host 未注册路由）时，回退到 Host 斜杠命令
+ *      `/pack <sessionId>`，ZIP 落到 ~/Downloads/dsh-session-pack 并在 Finder 中选中。
+ *
+ * 所有失败都写回菜单行（保持菜单打开），不再静默无反应。
+ */
+window.__ModuleLoader__.load({
+  id: 'dsh-session-pack',
+  factory(require) {
+    const React = require('react');
+    const h = React.createElement;
+
+    /** Host 下载路由的文档相对路径。 */
+    const ROUTE = 'api/session.pack';
+    /** 导入路由。 */
+    const UNPACK_ROUTE = 'api/session.unpack';
+    /** 超过这个体积就不在 JS 里缓冲，改交浏览器下载管理器。 */
+    const MAX_BLOB_BYTES = 200 * 1024 * 1024;
+
+    function zipFilename(sessionId) {
+      return `dsh-session-${String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_')}.zip`;
+    }
+
+    function messageOf(error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+
+    /** 用对象 URL 触发下载，避免依赖页面 scheme 对 download 属性的支持。 */
+    function saveBlob(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      anchor.rel = 'noopener';
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+
+    /** 大包走浏览器下载管理器（不缓冲）。 */
+    function saveByAnchor(sessionId) {
+      const anchor = document.createElement('a');
+      anchor.href = `${ROUTE}?sessionId=${encodeURIComponent(sessionId)}`;
+      anchor.download = zipFilename(sessionId);
+      anchor.rel = 'noopener';
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    }
+
+    /** 回退：调用 Host 的 /pack 命令，把 ZIP 写进本机输出目录。 */
+    async function packViaHostCommand(ctx, sessionId) {
+      let remote = null;
+      try {
+        remote = ctx.remote;
+      } catch {
+        remote = null;
+      }
+      if (!remote?.commands?.execute) throw new Error('下载路由不可用，且当前部署没有 host 命令通道');
+      const result = await remote.commands.execute(sessionId, `/pack ${sessionId}`);
+      if (!result?.ok) throw new Error(result?.error?.message ?? '命令执行失败');
+      if (result.value?.kind === 'error') throw new Error(result.value.text ?? '打包失败');
+      return '已打包到本机（Finder 中已选中）';
+    }
+
+    // 菜单行样式：尺寸与 token 取自宿主 MenuItemButton，类名加本插件前缀。
+    const styles = `
+.dsp-row { position: relative; }
+.dsp-item {
+  display: flex; align-items: center; gap: 5px; width: 100%;
+  min-height: 24px; padding: 2px 6px; border: none;
+  border-radius: var(--dsw-radius-sm); background: transparent;
+  cursor: pointer; font-size: 11px; line-height: 17px;
+  color: var(--dsw-alias-label-primary); text-align: left;
+}
+.dsp-item:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); }
+.dsp-item:disabled { cursor: default; opacity: .7; }
+.dsp-item-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dsp-item-icon { display: inline-flex; flex: none; width: 14px; height: 14px; align-items: center; justify-content: center; color: var(--dsw-alias-menu-icon, currentColor); }
+.dsp-item-error { color: var(--dsw-alias-state-error-primary); }
+.dsp-tab { display: flex; flex-direction: column; gap: 12px; }
+.dsp-tab-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+.dsp-tab-hint { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary, inherit); opacity: .8; }
+.dsp-tab-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dsp-hidden { display: none; }
+.dsp-input {
+  flex: 1; min-width: 220px; height: 30px; padding: 0 10px;
+  font-size: 12px; color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-l1, transparent);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.35));
+  border-radius: var(--dsw-radius-sm);
+}
+.dsp-btn {
+  height: 30px; padding: 0 12px; font-size: 12px; cursor: pointer;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-l1, transparent);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.35));
+  border-radius: var(--dsw-radius-sm);
+}
+.dsp-btn:disabled { opacity: .6; cursor: default; }
+.dsp-btn-primary { border-color: var(--dsw-alias-brand-primary, currentColor); }
+.dsp-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary, inherit); }
+.dsp-result { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-primary); }
+.dsp-result-error { color: var(--dsw-alias-state-error-primary); }
+.dsp-detail { max-height: 180px; overflow: auto; margin: 6px 0 0; padding: 8px;
+  font-size: 11px; line-height: 16px; white-space: pre-wrap;
+  background: var(--dsw-alias-bg-l2, rgba(127,127,127,.08)); border-radius: var(--dsw-radius-sm); }
+`;
+
+    function PackIcon() {
+      return h(
+        'svg',
+        { viewBox: '0 0 16 16', width: 14, height: 14, 'aria-hidden': true, fill: 'none', stroke: 'currentColor', strokeWidth: 1.4 },
+        h('path', { d: 'M8 2.5v7.5M8 10l-2.6-2.6M8 10l2.6-2.6', strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        h('path', { d: 'M3 11.5v1a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-1', strokeLinecap: 'round' }),
+      );
+    }
+
+    /** 组件需要 ctx 才能走 host 命令回退，因此在 apply 内部构造。 */
+    function createMenuItem(ctx) {
+      return function PackSessionMenuItem({ sessionId, useMenuOpenState }) {
+        // 与宿主内置菜单项一致：menuOpenState 由 slot 恒提供，顶层直接调用。
+        const [, setMenuOpen] = useMenuOpenState();
+        const [state, setState] = React.useState({ kind: 'idle', text: null });
+
+        const onSelect = async () => {
+          if (state.kind === 'busy') return;
+          setState({ kind: 'busy', text: '正在打包…' });
+          try {
+            const response = await fetch(`${ROUTE}?sessionId=${encodeURIComponent(sessionId)}`, {
+              credentials: 'same-origin',
+              cache: 'no-store',
+            });
+            if (response.ok) {
+              const size = Number(response.headers.get('content-length') ?? 0);
+              if (size > MAX_BLOB_BYTES) saveByAnchor(sessionId);
+              else saveBlob(await response.blob(), zipFilename(sessionId));
+              setState({ kind: 'idle', text: null });
+              setMenuOpen(false);
+              return;
+            }
+            // 只有"路由不存在/未授权"才回退；真正的服务端错误应如实报出。
+            if (response.status !== 404 && response.status !== 401) {
+              const body = (await response.text()).slice(0, 160);
+              throw new Error(`HTTP ${response.status}${body ? `：${body}` : ''}`);
+            }
+            console.warn('[session-pack] download route unavailable, falling back to host command:', response.status);
+            let note;
+            try {
+              note = await packViaHostCommand(ctx, sessionId);
+            } catch (fallbackError) {
+              throw new Error(`下载路由不可用（HTTP ${response.status}），命令回退也失败：${messageOf(fallbackError)}`);
+            }
+            setState({ kind: 'info', text: note });
+            setMenuOpen(false);
+          } catch (error) {
+            setState({ kind: 'error', text: messageOf(error) });
+            console.error('[session-pack] export failed:', error);
+          }
+        };
+
+        const label =
+          state.kind === 'busy'
+            ? state.text
+            : state.kind === 'error'
+              ? `导出失败：${state.text}`
+              : state.kind === 'info'
+                ? state.text
+                : '导出会话 ZIP';
+
+        return h(
+          'div',
+          { className: 'dsp-row' },
+          h(
+            'button',
+            {
+              type: 'button',
+              role: 'menuitem',
+              className: state.kind === 'error' ? 'dsp-item dsp-item-error' : 'dsp-item',
+              disabled: state.kind === 'busy',
+              title: state.kind === 'error' ? state.text : '导出该会话为 ZIP',
+              onClick: onSelect,
+            },
+            h('span', { className: 'dsp-item-icon' }, h(PackIcon)),
+            h('span', { className: 'dsp-item-label' }, label),
+          ),
+        );
+      };
+    }
+
+    /** 设置页「会话导入」tab：上传 ZIP 或填本机路径，交给 Host 还原。 */
+    function createImportTab() {
+      return function SessionImportTab() {
+        const [path, setPath] = React.useState('');
+        const [overwrite, setOverwrite] = React.useState(false);
+        const [state, setState] = React.useState({ kind: 'idle', text: null });
+        const fileRef = React.useRef(null);
+
+        const applyResult = (payload) => {
+          if (!payload?.ok && payload?.error) {
+            setState({ kind: 'error', text: payload.error });
+            return;
+          }
+          const parts = [`还原 ${payload.restored} 个会话`];
+          if (payload.skipped) parts.push(`跳过 ${payload.skipped} 个（已存在）`);
+          if (payload.failed) parts.push(`失败 ${payload.failed} 个`);
+          if (payload.attachments) parts.push(`附件 ${payload.attachments} 个`);
+          setState({
+            kind: payload.failed && !payload.restored ? 'error' : 'done',
+            text: parts.join('，'),
+            detail: payload.detail ?? null,
+            workspaces: payload.workspaces ?? [],
+          });
+        };
+
+        const post = async (init) => {
+          setState({ kind: 'busy', text: '正在导入…' });
+          try {
+            const { url: target, ...rest } = init;
+            const response = await fetch(target ?? UNPACK_ROUTE, { method: 'POST', credentials: 'same-origin', cache: 'no-store', ...rest });
+            if (!response.ok && response.status !== 200) {
+              const body = await response.text();
+              throw new Error(`HTTP ${response.status}${body ? `：${body.slice(0, 160)}` : ''}`);
+            }
+            applyResult(await response.json());
+          } catch (error) {
+            setState({ kind: 'error', text: messageOf(error) });
+          }
+        };
+
+        const importFile = async (file) => {
+          if (!file) return;
+          const bytes = await file.arrayBuffer();
+          const url = overwrite ? `${UNPACK_ROUTE}?overwrite=1` : UNPACK_ROUTE;
+          await post({ url, headers: { 'content-type': 'application/zip' }, body: bytes });
+        };
+
+        const importPath = () => {
+          const value = path.trim();
+          if (!value) {
+            setState({ kind: 'error', text: '请填写 ZIP 的本机路径' });
+            return;
+          }
+          return post({ headers: { 'content-type': 'application/json' }, body: JSON.stringify({ zipPath: value, overwrite }) });
+        };
+
+        const busy = state.kind === 'busy';
+        return h(
+          'div',
+          { className: 'dsp-tab' },
+          h('h3', { className: 'dsp-tab-title' }, '会话导入'),
+          h(
+            'p',
+            { className: 'dsp-tab-hint' },
+            '导入由「导出会话 ZIP」或 /pack 生成的压缩包；还原后会话会出现在侧边栏原来的工作区下（重启后归组）。',
+          ),
+          h(
+            'div',
+            { className: 'dsp-tab-row' },
+            h('input', {
+              ref: fileRef,
+              type: 'file',
+              accept: '.zip,application/zip',
+              className: 'dsp-hidden',
+              onChange: (event) => {
+                const file = event.target.files?.[0];
+                importFile(file);
+                event.target.value = '';
+              },
+            }),
+            h(
+              'button',
+              { type: 'button', className: 'dsp-btn dsp-btn-primary', disabled: busy, onClick: () => fileRef.current?.click() },
+              '选择 ZIP 文件导入',
+            ),
+            h(
+              'label',
+              { className: 'dsp-check' },
+              h('input', { type: 'checkbox', checked: overwrite, onChange: (e) => setOverwrite(e.target.checked) }),
+              '覆盖已存在会话',
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dsp-tab-row' },
+            h('input', {
+              type: 'text',
+              className: 'dsp-input',
+              placeholder: '或填写 ZIP 的本机路径，例如 ~/Downloads/dsh-session-xxx.zip',
+              value: path,
+              onChange: (e) => setPath(e.target.value),
+            }),
+            h('button', { type: 'button', className: 'dsp-btn', disabled: busy, onClick: importPath }, '从路径导入'),
+          ),
+          busy || state.kind === 'error' || state.kind === 'done'
+            ? h(
+                'div',
+                { className: state.kind === 'error' ? 'dsp-result dsp-result-error' : 'dsp-result' },
+                state.text,
+                state.detail ? h('pre', { className: 'dsp-detail' }, state.detail) : null,
+              )
+            : null,
+        );
+      };
+    }
+
+    return {
+      inject: ['slots', 'remote'],
+      apply(ctx) {
+        ctx.effect(() => {
+          const style = document.createElement('style');
+          style.dataset.plugin = 'dsh-session-pack';
+          style.textContent = styles;
+          document.head.appendChild(style);
+          return () => style.remove();
+        }, 'session-pack: styles');
+
+        const PackSessionMenuItem = createMenuItem(ctx);
+        ctx.slots.inject('sidebar.workspaces.session.menu.item', () =>
+          ctx.slots.register(
+            {
+              name: 'sidebar.workspaces.session.menu.item',
+              id: 'session-pack.export',
+              order: 500,
+            },
+            PackSessionMenuItem,
+          ),
+        );
+
+        // 设置 → 插件 里的「会话导入」tab
+        ctx.slots.inject('settings.plugins.tab', () =>
+          ctx.slots.register(
+            {
+              name: 'settings.plugins.tab',
+              id: 'session-pack.import',
+              order: 20,
+              label: () => '会话导入',
+            },
+            createImportTab(),
+          ),
+        );
+      },
+    };
+  },
+});

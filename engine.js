@@ -1,0 +1,759 @@
+/**
+ * Session-pack engine: read DSH session logs, render a transcript, stage files,
+ * and produce one ZIP for upload. No DSH imports so it can also be run standalone
+ * (`node engine.js selftest`) to verify the pipeline without the Host.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import zlib from 'node:zlib';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { zipDirectoryToFile, unzipToDirectory } from './zip.js';
+
+export const ENGINE_VERSION = '1.0.0';
+
+export function resolveDshHome(explicit) {
+  if (explicit) return path.resolve(explicit);
+  if (process.env.DSH_HOME) return path.resolve(process.env.DSH_HOME);
+  return path.join(os.homedir(), '.dsh');
+}
+
+export function fmtBytes(n) {
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return `${n.toFixed(n < 10 && i > 0 ? 1 : 0)} ${u[i]}`;
+}
+
+export function stamp(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+const fmtTime = (ms) => {
+  if (!ms) return '-';
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
+/**
+ * Decompress every zstd frame in a DSH session log. DSH appends one frame per
+ * write batch, so a single-pass decompressor would return only the first event.
+ */
+export function decompressFrames(buf) {
+  const MAGIC = 0xfd2fb528;
+  const chunks = [];
+  let p = 0;
+  let frames = 0;
+  while (p + 4 <= buf.length) {
+    if (buf.readUInt32LE(p) !== MAGIC) break;
+    const start = p;
+    try {
+      p += 4;
+      const fhd = buf[p++];
+      const fcsFlag = fhd >> 6;
+      const singleSegment = (fhd >> 5) & 1;
+      const checksum = (fhd >> 2) & 1;
+      if (!singleSegment) p += 1;
+      p += [0, 1, 2, 4][fhd & 3];
+      p += [singleSegment ? 1 : 0, 2, 4, 8][fcsFlag];
+      for (;;) {
+        const bh = buf.readUIntLE(p, 3);
+        p += 3;
+        const last = bh & 1;
+        const type = (bh >> 1) & 3;
+        const size = bh >> 3;
+        p += type === 1 ? 1 : size;
+        if (last) break;
+      }
+      if (checksum) p += 4;
+      if (p > buf.length) break;
+    } catch {
+      break; // 活会话末尾可能正在写入
+    }
+    try {
+      chunks.push(zlib.zstdDecompressSync(buf.subarray(start, p)));
+      frames++;
+    } catch {
+      break;
+    }
+  }
+  return { text: Buffer.concat(chunks).toString('utf8'), frames };
+}
+
+export function readLog(file) {
+  const buf = fs.readFileSync(file);
+  const { text, frames } = decompressFrames(buf);
+  const records = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      records.push(JSON.parse(line));
+    } catch {
+      /* 截断的尾行 */
+    }
+  }
+  return { records, frames, sizeBytes: buf.length, sha256: crypto.createHash('sha256').update(buf).digest('hex') };
+}
+
+export function discoverSessions(dshHome) {
+  const root = path.join(resolveDshHome(dshHome), 'sessions');
+  const out = [];
+  if (!fs.existsSync(root)) return out;
+  for (const slug of fs.readdirSync(root)) {
+    const dir = path.join(root, slug);
+    let st;
+    try {
+      st = fs.statSync(dir);
+    } catch {
+      continue;
+    }
+    if (!st.isDirectory()) continue;
+    for (const id of fs.readdirSync(dir)) {
+      const file = path.join(dir, id, 'session.v4.jsonl.zstd');
+      if (!fs.existsSync(file)) continue;
+      const fst = fs.statSync(file);
+      out.push({ id, slug, dir: path.join(dir, id), file, sizeBytes: fst.size, mtimeMs: fst.mtimeMs });
+    }
+  }
+  return out.sort((a, b) => a.mtimeMs - b.mtimeMs);
+}
+
+const textOf = (rec) => {
+  const content = rec?.data?.content ?? rec?.data?.message?.content ?? [];
+  if (!Array.isArray(content)) return '';
+  return content.filter((p) => p.type === 'text').map((p) => p.text).join('\n').trim();
+};
+
+export function analyze(records) {
+  const head = records.find((r) => r.type === 'session') || {};
+  const titleRec = [...records].reverse().find((r) => r.type === 'session/title');
+  const firstUser = records.find((r) => r.type === 'user/message' && r.data?.source?.kind === 'user');
+  const title = titleRec?.data?.title || (firstUser ? textOf(firstUser).slice(0, 40).replace(/\s+/g, ' ') : '(无标题)');
+  const models = new Set();
+  for (const r of records) {
+    if (r.type === 'request/header' && r.data?.header?.config?.model) {
+      const c = r.data.header.config;
+      models.add(c.provider ? `${c.provider}/${c.model}` : c.model);
+    }
+  }
+  const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+  let turns = 0;
+  const attachments = new Map();
+  for (const r of records) {
+    if (r.type === 'turn/start') turns++;
+    if (r.type === 'assistant/message' && r.data?.usage) {
+      const u = r.data.usage;
+      tokens.input += u.inputTokens || 0;
+      tokens.output += u.outputTokens || 0;
+      tokens.cacheRead += u.cacheReadTokens || 0;
+      tokens.cacheWrite += u.cacheWriteTokens || 0;
+      tokens.total += u.totalTokens || 0;
+    }
+    const content = r.data?.content ?? r.data?.message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const p of content) {
+      const a = p?.attachment;
+      if (typeof a?.attachmentId === 'string' && a.attachmentId.startsWith('sha256:')) {
+        const id = a.attachmentId.slice(7);
+        attachments.set(id, { id, mediaType: a.mediaType || '', name: a.name || '', bytes: a.bytes || 0 });
+      }
+    }
+  }
+  const pick = (type, key) => records.find((r) => r.type === type)?.data?.[key] ?? null;
+  return {
+    title,
+    cwd: head.cwd ?? null,
+    createdAt: head.createdAt ?? null,
+    agentPreset: head.agentPreset ?? null,
+    lastActivity: records.length ? records[records.length - 1].time ?? null : null,
+    models: [...models],
+    turns,
+    tokens,
+    attachments: [...attachments.values()],
+    sandboxMode: pick('sandbox/mode', 'mode'),
+    approvalPolicy: pick('approval/policy', 'policy'),
+    userMessages: records.filter((r) => r.type === 'user/message' && r.data?.source?.kind === 'user').length,
+    assistantMessages: records.filter((r) => r.type === 'assistant/message').length,
+    toolCalls: records.filter((r) => r.type === 'tool/call').length,
+    records: records.length,
+  };
+}
+
+const prettyJson = (s) => {
+  try {
+    return JSON.stringify(JSON.parse(s), null, 2);
+  } catch {
+    return String(s);
+  }
+};
+
+export function renderTranscript(meta, records, opts = {}) {
+  const reasoning = opts.reasoning !== false;
+  const tools = opts.tools !== false;
+  const maxToolChars = opts.maxToolChars ?? 2000;
+  const L = [];
+  L.push(`# ${meta.title}`, '');
+  L.push('| 字段 | 值 |', '| --- | --- |');
+  L.push(`| Session | \`${meta.id}\` |`);
+  L.push(`| 工作目录 | \`${meta.cwd ?? '-'}\` |`);
+  L.push(`| 创建时间 | ${fmtTime(meta.createdAt)} |`);
+  L.push(`| 模型 | ${(meta.models || []).join(', ') || '-'} |`);
+  L.push(`| 轮次 / 记录 | ${meta.turns} / ${meta.records} |`);
+  L.push(`| 消息 | 用户 ${meta.userMessages} · 助手 ${meta.assistantMessages} · 工具 ${meta.toolCalls} |`);
+  L.push(`| Token | 输入 ${meta.tokens.input} · 输出 ${meta.tokens.output} · 合计 ${meta.tokens.total} |`);
+  L.push('');
+  for (const rec of records) {
+    if (rec.type === 'user/message') {
+      const kind = rec.data?.source?.kind ?? 'user';
+      const text = textOf(rec);
+      if (!text) continue;
+      if (kind === 'user') L.push(`## 🧑 用户 · ${fmtTime(rec.time)}`, '', text, '');
+      else L.push(`<details><summary>📎 注入上下文 (${kind})</summary>`, '', text, '', '</details>', '');
+      continue;
+    }
+    if (rec.type === 'assistant/message') {
+      const content = rec.data?.message?.content ?? [];
+      const texts = content.filter((p) => p.type === 'text').map((p) => p.text).join('\n\n').trim();
+      const think = content.filter((p) => p.type === 'reasoning').map((p) => p.text).join('\n\n').trim();
+      const calls = content.filter((p) => p.type === 'tool-call');
+      const images = content.filter((p) => p.type === 'image');
+      if (!texts && !calls.length && !images.length && !(reasoning && think)) continue;
+      L.push(`## 🤖 助手 · ${fmtTime(rec.time)}`, '');
+      if (reasoning && think) L.push('<details><summary>思考过程</summary>', '', think, '', '</details>');
+      if (texts) L.push(texts, '');
+      for (const img of images) {
+        const a = img.attachment;
+        if (a) L.push(`> 🖼 \`${a.name || a.attachmentId}\` (${a.mediaType}, ${a.bytes} B)`, '');
+      }
+      if (tools) {
+        for (const c of calls) L.push('<details><summary>🔧 工具调用 ' + c.name + '</summary>', '', '```json', prettyJson(c.arguments), '```', '', '</details>', '');
+      }
+      continue;
+    }
+    if (rec.type === 'tool/result' && tools) {
+      const text = textOf(rec);
+      if (!text) continue;
+      L.push('```text', text.length > maxToolChars ? text.slice(0, maxToolChars) + '\n… (截断)' : text, '```', '');
+    }
+  }
+  return L.join('\n');
+}
+
+const EXT = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/svg+xml': 'svg',
+  'application/pdf': 'pdf',
+  'text/plain': 'txt',
+  'text/markdown': 'md',
+  'application/json': 'json',
+  'application/zip': 'zip',
+};
+
+/**
+ * Build one ZIP for the given sessions.
+ * @param {object} options
+ * @param {string} [options.dshHome] - DSH home (defaults to $DSH_HOME)
+ * @param {string[]} [options.sessionIds] - explicit session ids; empty means all
+ * @param {string} [options.workspace] - slug substring filter
+ * @param {string} options.outDir - where the zip lands
+ * @param {boolean} [options.includeMarkdown=true]
+ * @param {boolean} [options.includeLog=true] - original lossless .jsonl.zstd
+ * @param {boolean} [options.includeJsonl=false] - decompressed canonical JSONL
+ * @param {boolean} [options.includeMedia=true] - attachments referenced by the logs
+ * @param {string} [options.name] - zip base name
+ */
+export function pack(options) {
+  const dshHome = resolveDshHome(options.dshHome);
+  const outDir = path.resolve(options.outDir ?? path.join(os.homedir(), 'Downloads', 'dsh-session-pack'));
+  const includeMarkdown = options.includeMarkdown !== false;
+  const includeLog = options.includeLog !== false;
+  const includeJsonl = options.includeJsonl === true;
+  const includeMedia = options.includeMedia !== false;
+  const maxRecords = options.maxRecords ?? 0;
+
+  let candidates = discoverSessions(dshHome);
+  if (options.sessionIds?.length) {
+    const wants = options.sessionIds.map((w) => String(w));
+    candidates = candidates.filter((s) => wants.some((w) => s.id === w || s.id.startsWith(w) || s.id.startsWith(`session-${w}`)));
+  }
+  if (options.workspace) candidates = candidates.filter((s) => s.slug.includes(options.workspace));
+  if (!candidates.length) throw new Error('没有匹配到任何会话');
+
+  fs.mkdirSync(outDir, { recursive: true });
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-pack-'));
+  const mediaDir = path.join(staging, 'media');
+  const mediaExt = new Map();
+  let mediaCopied = 0;
+  const indexEntries = [];
+  let recordsTotal = 0;
+  let bytesLog = 0;
+  const truncated = [];
+
+  try {
+    for (const s of candidates) {
+      const { records, frames, sizeBytes, sha256 } = readLog(s.file);
+      if (!records.length) continue;
+      const meta = analyze(records);
+      const id = s.id;
+      const dir = path.join(staging, s.slug, id);
+      fs.mkdirSync(dir, { recursive: true });
+
+      if (includeMarkdown) {
+        const md = renderTranscript(
+          { ...meta, id },
+          maxRecords && records.length > maxRecords ? records.slice(-maxRecords) : records,
+          { reasoning: options.reasoning, tools: options.tools, maxToolChars: options.maxToolChars },
+        );
+        fs.writeFileSync(path.join(dir, 'transcript.md'), md);
+        if (records.length > maxRecords && maxRecords > 0) truncated.push(id);
+      }
+      if (includeLog) fs.copyFileSync(s.file, path.join(dir, path.basename(s.file)));
+      if (includeJsonl) {
+        fs.writeFileSync(path.join(dir, 'session.v4.jsonl'), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      }
+      const entry = {
+        id,
+        workspace: s.slug,
+        cwd: meta.cwd,
+        title: meta.title,
+        createdAt: meta.createdAt,
+        lastActivity: meta.lastActivity,
+        models: meta.models,
+        turns: meta.turns,
+        tokens: meta.tokens,
+        ...{ userMessages: meta.userMessages, assistantMessages: meta.assistantMessages, toolCalls: meta.toolCalls, records: meta.records },
+        frames,
+        sizeBytes,
+        sha256,
+        attachments: meta.attachments.map((a) => a.id),
+        files: {
+          transcript: includeMarkdown ? `${s.slug}/${id}/transcript.md` : null,
+          log: includeLog ? `${s.slug}/${id}/session.v4.jsonl.zstd` : null,
+          jsonl: includeJsonl ? `${s.slug}/${id}/session.v4.jsonl` : null,
+        },
+      };
+      fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(entry, null, 2) + '\n');
+
+      if (includeMedia && meta.attachments.length) {
+        fs.mkdirSync(mediaDir, { recursive: true });
+        for (const a of meta.attachments) {
+          const ext = EXT[a.mediaType] || (a.name.includes('.') ? a.name.split('.').pop().toLowerCase() : 'bin');
+          const target = path.join(mediaDir, `${a.id}.${ext}`);
+          mediaExt.set(a.id, ext);
+          if (fs.existsSync(target)) continue;
+          const src = path.join(dshHome, 'attachments', 'v1', 'objects', a.id.slice(0, 2), a.id);
+          if (!fs.existsSync(src)) continue;
+          fs.copyFileSync(src, target);
+          mediaCopied++;
+        }
+      }
+      indexEntries.push(entry);
+      recordsTotal += records.length;
+      bytesLog += sizeBytes;
+    }
+
+    if (!indexEntries.length) throw new Error('没有匹配到任何会话');
+
+    const totals = indexEntries.reduce(
+      (acc, e) => {
+        acc.sessions++;
+        acc.records += e.records;
+        acc.tokens.total += e.tokens.total;
+        acc.tokens.input += e.tokens.input;
+        acc.tokens.output += e.tokens.output;
+        acc.bytes += e.sizeBytes;
+        return acc;
+      },
+      { sessions: 0, records: 0, tokens: { total: 0, input: 0, output: 0 }, bytes: 0 },
+    );
+
+    const summary = {
+      tool: 'dsh-session-pack',
+      engineVersion: ENGINE_VERSION,
+      generatedAt: new Date().toISOString(),
+      dshHome,
+      mediaExt: Object.fromEntries(mediaExt),
+      truncatedTranscripts: truncated,
+      totals,
+      sessions: indexEntries,
+    };
+    fs.writeFileSync(path.join(staging, 'index.json'), JSON.stringify(summary, null, 2) + '\n');
+    fs.writeFileSync(path.join(staging, 'index.md'), renderIndex(summary));
+
+    const base = options.name || `dsh-pack-${indexEntries.length === candidates.length && !options.sessionIds && !options.workspace ? 'all' : indexEntries.length + 'sessions'}-${stamp()}`;
+    const zipPath = path.join(outDir, `${base}.zip`);
+    const zipped = zipDirectory(staging, zipPath, options.compressionLevel);
+    return {
+      zipPath,
+      bytes: fs.statSync(zipPath).size,
+      sessions: indexEntries.length,
+      records: recordsTotal,
+      tokens: totals.tokens.total,
+      mediaCopied,
+      sourceBytes: bytesLog,
+      titles: indexEntries.map((e) => e.title).slice(0, 20),
+      truncated,
+    };
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+function renderIndex(summary) {
+  const L = [];
+  L.push('# DSH 会话打包索引', '');
+  L.push(`- 生成时间：${summary.generatedAt}`);
+  L.push(`- 来源：\`${summary.dshHome}\``);
+  L.push(`- 会话 ${summary.totals.sessions} · 记录 ${summary.totals.records.toLocaleString()} · Token ${summary.totals.tokens.total.toLocaleString()}`);
+  L.push(`- 原始日志 ${fmtBytes(summary.totals.bytes)}`, '');
+  const byWs = {};
+  for (const e of summary.sessions) (byWs[e.workspace] ??= []).push(e);
+  for (const [slug, items] of Object.entries(byWs)) {
+    L.push(`## 📁 ${items[0].cwd ?? slug}`, '', `\`${slug}\` · ${items.length} 个会话`, '');
+    L.push('| 会话 | 最后活动 | 消息 | 记录 | Token |', '| --- | --- | --- | --- | --- |');
+    for (const e of items.sort((a, b) => (b.lastActivity ?? 0) - (a.lastActivity ?? 0))) {
+      const link = e.files.transcript ? e.files.transcript : e.files.log;
+      L.push(`| [${(e.title || '').replace(/\|/g, '\\|').slice(0, 60)}](${link}) | ${fmtTime(e.lastActivity)} | ${e.userMessages}/${e.assistantMessages} | ${e.records} | ${e.tokens.total.toLocaleString()} |`);
+    }
+    L.push('');
+  }
+  return L.join('\n');
+}
+
+function zipDirectory(staging, zipPath, compressionLevel) {
+  fs.rmSync(zipPath, { force: true });
+  return zipDirectoryToFile(staging, zipPath, { level: compressionLevel ?? 6 });
+}
+
+export function listZips(outDir) {
+  if (!fs.existsSync(outDir)) return [];
+  return fs
+    .readdirSync(outDir)
+    .filter((f) => f.endsWith('.zip'))
+    .map((f) => {
+      const st = fs.statSync(path.join(outDir, f));
+      return { name: f, bytes: st.size, mtime: st.mtimeMs };
+    })
+    .sort((a, b) => b.mtime - a.mtime);
+}
+
+// ---------------------------------------------------------------- 路径编码（与 DSH JSONL 后端一致）
+// 见 @deepseek-ai/dsh-session-persistence-jsonl 的 encodeSegment / projectKey：
+// 会话日志落在 sessions/<projectKey(cwd)>/<encodeSegment(id)>/session.v<N>.jsonl.zstd
+
+export function encodeSegment(raw) {
+  if (raw.length === 0) throw new Error('cannot encode an empty path segment');
+  if (raw === '.') return '~002E';
+  if (raw === '..') return '~002E~002E';
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    const ch = String.fromCharCode(code);
+    if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) out += ch;
+    else out += '~' + code.toString(16).toUpperCase().padStart(4, '0');
+  }
+  return out;
+}
+
+export function projectKey(cwd) {
+  if (cwd.length === 0) throw new Error('cannot encode an empty project path');
+  let readable = '';
+  let separatorRun = false;
+  for (let i = 0; i < cwd.length; i++) {
+    const code = cwd.charCodeAt(i);
+    const ch = String.fromCharCode(code);
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!separatorRun) readable += '-';
+      separatorRun = true;
+    } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      readable += ch;
+      separatorRun = false;
+    } else {
+      readable += '~' + code.toString(16).toUpperCase().padStart(4, '0');
+      separatorRun = false;
+    }
+  }
+  return `--${(readable.replace(/^-+/, '') || 'root').slice(0, 251)}--`;
+}
+
+export function sessionLogPath(dshHome, cwd, id, version) {
+  const root = path.join(resolveDshHome(dshHome), 'sessions');
+  const dir = cwd === undefined || cwd === null ? path.join(root, '_no-cwd') : path.join(root, projectKey(cwd));
+  const name = version === 4 ? 'session.v4.jsonl.zstd' : `session.v${version}.jsonl.zstd`;
+  return { dir: path.join(dir, encodeSegment(id)), file: path.join(dir, encodeSegment(id), name) };
+}
+
+// ---------------------------------------------------------------- 还原
+/**
+ * 从 ZIP 还原会话日志（及附件）到 DSH 数据目录。
+ * @param {object} options
+ * @param {string} options.zipPath
+ * @param {string} [options.dshHome]
+ * @param {boolean} [options.overwrite=false]
+ * @param {boolean} [options.createWorkspaceDirs=true]
+ * @param {boolean} [options.dryRun=false]
+ */
+export async function restore(options) {
+  const zipPath = path.resolve(options.zipPath);
+  if (!fs.existsSync(zipPath)) throw new Error(`找不到文件或目录：${zipPath}`);
+  // 目录 = 已经解压好的包，直接就地读取；文件 = ZIP，需要解到临时目录
+  const isDirectory = fs.statSync(zipPath).isDirectory();
+  const dshHome = resolveDshHome(options.dshHome);
+  const overwrite = options.overwrite === true;
+  const createDirs = options.createWorkspaceDirs !== false;
+  const dryRun = options.dryRun === true;
+  const staging = isDirectory ? zipPath : fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-restore-'));
+  const result = {
+    zipPath,
+    source: isDirectory ? 'directory' : 'zip',
+    dshHome,
+    restored: [],
+    skipped: [],
+    failed: [],
+    attachments: { copied: 0, skipped: 0, mismatched: 0 },
+    workspaces: [],
+    warnings: [],
+    dryRun,
+  };
+
+  try {
+    if (!isDirectory) await unzipTo(zipPath, staging);
+
+    let entries = [];
+    const indexPath = path.join(staging, 'index.json');
+    if (fs.existsSync(indexPath)) {
+      try {
+        const idx = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+        if (Array.isArray(idx.sessions)) entries = idx.sessions.map((e) => ({ id: e.id, cwd: e.cwd ?? null, files: e.files ?? {} }));
+      } catch {
+        result.warnings.push('index.json 无法解析，改为扫描压缩包内的会话日志');
+      }
+    }
+
+    if (!entries.length) {
+      entries = scanZipEntries(staging).map((f) => {
+        const header = tryReadHeader(path.join(staging, f));
+        return { id: header?.id ?? path.basename(path.dirname(f)), cwd: header?.cwd ?? null, files: { log: f }, _path: f };
+      });
+    }
+
+    for (const entry of entries) {
+      const logRel = entry.files?.log ?? entry._path ?? null;
+      const jsonlRel = entry.files?.jsonl ?? null;
+      let logAbs = logRel ? path.join(staging, logRel) : null;
+      if (!logAbs || !fs.existsSync(logAbs)) logAbs = jsonlRel ? path.join(staging, jsonlRel) : null;
+      if (!logAbs || !fs.existsSync(logAbs)) {
+        result.failed.push({ id: entry.id, reason: '压缩包内缺少会话日志' });
+        continue;
+      }
+
+      let buf = fs.readFileSync(logAbs);
+      const isZstd = logAbs.endsWith('.zstd');
+      const text = isZstd ? decompressFrames(buf).text : buf.toString('utf8');
+      // 只切首行，避免为整份日志建一个巨大的行数组
+      const nl = text.indexOf('\n');
+      const headerLine = (nl < 0 ? text : text.slice(0, nl)).trim();
+      let header;
+      try {
+        header = JSON.parse(headerLine);
+      } catch {
+        result.failed.push({ id: entry.id, reason: '日志首行不是合法的会话头' });
+        continue;
+      }
+      if (header.type !== 'session' || typeof header.id !== 'string') {
+        result.failed.push({ id: entry.id, reason: '日志首行缺少 session 头' });
+        continue;
+      }
+      const id = header.id;
+      const cwd = header.cwd ?? entry.cwd ?? null;
+      const version = typeof header.version === 'number' ? header.version : 4;
+      const target = sessionLogPath(dshHome, cwd, id, version);
+
+      if (!isZstd) {
+        const zstd = recompress(text);
+        if (!zstd) {
+          result.failed.push({ id, reason: '压缩包内只有解压后的 JSONL，且当前 Node 不支持 zstd 压缩' });
+          continue;
+        }
+        buf = zstd;
+      }
+
+      const exists = fs.existsSync(target.file);
+      if (exists && !overwrite) {
+        result.skipped.push({ id, reason: '目标已存在（加 overwrite 可覆盖）', path: target.file });
+        continue;
+      }
+      if (!dryRun) {
+        fs.mkdirSync(target.dir, { recursive: true });
+        fs.writeFileSync(target.file, buf);
+      }
+      if (cwd && !fs.existsSync(cwd)) {
+        if (createDirs && !dryRun) fs.mkdirSync(cwd, { recursive: true });
+        result.warnings.push(`工作区目录不存在${createDirs && !dryRun ? '，已创建' : ''}：${cwd}`);
+      }
+      let recordCount = 0;
+      for (let i = 0, ln = 0; i <= text.length; i++) {
+        if (i === text.length || text.charCodeAt(i) === 10) {
+          if (i > ln) recordCount++;
+          ln = i + 1;
+        }
+      }
+      result.restored.push({ id, cwd, path: target.file, replaced: exists, records: recordCount });
+      if (cwd && !result.workspaces.includes(cwd)) result.workspaces.push(cwd);
+    }
+
+    const mediaDir = path.join(staging, 'media');
+    if (fs.existsSync(mediaDir) && fs.statSync(mediaDir).isDirectory()) {
+      for (const name of fs.readdirSync(mediaDir)) {
+        const hash = name.replace(/\.[^.]+$/, '');
+        if (!/^[a-f0-9]{64}$/i.test(hash)) {
+          result.attachments.skipped++;
+          continue;
+        }
+        const body = fs.readFileSync(path.join(mediaDir, name));
+        const digest = crypto.createHash('sha256').update(body).digest('hex');
+        if (digest !== hash.toLowerCase()) {
+          result.attachments.mismatched++;
+          continue;
+        }
+        const dstDir = path.join(dshHome, 'attachments', 'v1', 'objects', hash.slice(0, 2));
+        const dst = path.join(dstDir, hash);
+        if (fs.existsSync(dst)) {
+          result.attachments.skipped++;
+          continue;
+        }
+        if (!dryRun) {
+          fs.mkdirSync(dstDir, { recursive: true });
+          fs.writeFileSync(dst, body);
+        }
+        result.attachments.copied++;
+      }
+    }
+
+    if (result.restored.length && !dryRun) {
+      result.note = '会话日志已写入；DSH 会在下次启动时按其 cwd 自动归组到对应工作区';
+    }
+    return result;
+  } finally {
+    if (!isDirectory) fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+async function unzipTo(zipPath, staging) {
+  return unzipToDirectory(zipPath, staging);
+}
+
+function scanZipEntries(staging) {
+  const out = [];
+  const walk = (dir) => {
+    for (const name of fs.readdirSync(dir)) {
+      const p = path.join(dir, name);
+      const st = fs.statSync(p);
+      if (st.isDirectory()) walk(p);
+      else if (/session\.v\d+\.jsonl(\.zstd)?$/.test(name)) out.push(path.relative(staging, p));
+    }
+  };
+  walk(staging);
+  return out;
+}
+
+function tryReadHeader(file) {
+  try {
+    const buf = fs.readFileSync(file);
+    const text = file.endsWith('.zstd') ? decompressFrames(buf).text : buf.toString('utf8');
+    const line = text.split('\n').find((l) => l.trim());
+    const head = JSON.parse(line);
+    return head.type === 'session' ? head : null;
+  } catch {
+    return null;
+  }
+}
+
+function recompress(text) {
+  if (typeof zlib.zstdCompressSync !== 'function') return null;
+  try {
+    return zlib.zstdCompressSync(Buffer.from(text, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export async function listRestorable(zipPath) {
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-restore-peek-'));
+  try {
+    await unzipTo(path.resolve(zipPath), staging);
+    const idxPath = path.join(staging, 'index.json');
+    if (fs.existsSync(idxPath)) {
+      const idx = JSON.parse(fs.readFileSync(idxPath, 'utf8'));
+      return {
+        source: 'index.json',
+        generatedAt: idx.generatedAt,
+        totals: idx.totals,
+        sessions: (idx.sessions ?? []).map((e) => ({ id: e.id, cwd: e.cwd, title: e.title, records: e.records })),
+      };
+    }
+    const files = scanZipEntries(staging);
+    return { source: 'scan', sessions: files.map((f) => ({ file: f, id: tryReadHeader(path.join(staging, f))?.id ?? null })) };
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------- CLI（自检 / 手工操作）
+
+function parseCli(argv) {
+  const valueFlags = new Set(['--out', '--dsh-home', '--workspace']);
+  const flags = new Set();
+  const positional = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (valueFlags.has(a)) {
+      flags.add(`${a}=${argv[++i]}`);
+    } else if (a.startsWith('--')) {
+      flags.add(a);
+    } else {
+      positional.push(a);
+    }
+  }
+  const get = (name) => {
+    const hit = [...flags].find((f) => f.startsWith(`${name}=`));
+    return hit ? hit.slice(name.length + 1) : undefined;
+  };
+  return { flags, positional, get };
+}
+
+const isMain = process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain && process.argv[2]) {
+  const cli = parseCli(process.argv.slice(3));
+  const cmd = process.argv[2];
+  const outDir = cli.get('--out') ?? path.join(os.tmpdir(), 'dsh-pack-selftest');
+  if (cmd === 'selftest') {
+    const r = pack({
+      sessionIds: cli.positional.length ? cli.positional : undefined,
+      workspace: cli.get('--workspace'),
+      outDir,
+      includeJsonl: cli.flags.has('--jsonl'),
+    });
+    console.log(JSON.stringify(r, null, 2));
+  } else if (cmd === 'restore') {
+    const r = await restore({
+      zipPath: cli.positional[0],
+      dshHome: cli.get('--dsh-home'),
+      overwrite: cli.flags.has('--overwrite'),
+      dryRun: cli.flags.has('--dry-run'),
+    });
+    console.log(JSON.stringify(r, null, 2));
+  } else if (cmd === 'peek') {
+    console.log(JSON.stringify(await listRestorable(cli.positional[0]), null, 2));
+  }
+}

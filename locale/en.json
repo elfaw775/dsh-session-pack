@@ -1,0 +1,4 @@
+{
+  "title": "Session Pack",
+  "description": "Package sessions into a ZIP for upload with /pack, and restore sessions and workspaces from a ZIP."
+}

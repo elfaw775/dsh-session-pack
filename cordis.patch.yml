@@ -1,0 +1,4 @@
+# 把本插件插入当前 profile。
+- insert:
+    - id: session-pack
+      name: 'dsh-session-pack'

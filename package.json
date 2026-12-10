@@ -1,0 +1,71 @@
+{
+  "name": "dsh-session-pack",
+  "version": "1.2.3",
+  "description": "DSH 会话打包/还原：把 DeepSeek Harness 的会话打成 ZIP 便于上传，也能从 ZIP 还原会话与工作区",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "session",
+    "export",
+    "archive",
+    "zip",
+    "backup",
+    "cordis-plugin"
+  ],
+  "author": "elfaw775",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/elfaw775/dsh-session-pack.git"
+  },
+  "homepage": "https://github.com/elfaw775/dsh-session-pack#readme",
+  "bugs": {
+    "url": "https://github.com/elfaw775/dsh-session-pack/issues"
+  },
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "bin": {
+    "dsh-session-pack": "./cli.js"
+  },
+  "engines": {
+    "node": ">=22.15"
+  },
+  "files": [
+    "index.js",
+    "engine.js",
+    "zip.js",
+    "cli.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "icon": "./icon.svg",
+  "meta": {
+    "title": "Session Pack 会话打包",
+    "description": "斜杠命令 /pack 把会话打包成 ZIP（含对话稿、原始日志、图片），也能从 ZIP 还原会话与工作区。"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
