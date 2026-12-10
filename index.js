@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { Worker } from 'node:worker_threads';
 import { spawn } from 'node:child_process';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
@@ -33,6 +34,9 @@ export const PACK_ROUTE = '/api/session.pack';
 
 /** 导入（还原）用的 Host 路由；客户端设置页调用。 */
 export const UNPACK_ROUTE = '/api/session.unpack';
+
+/** 全量打包路由（结果写盘，不经浏览器传输）。 */
+export const PACK_ALL_ROUTE = '/api/session.pack-all';
 
 /** 插件版本：直接读 manifest，避免自检里的版本号与 package.json 不同步。 */
 const PLUGIN_VERSION = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
@@ -326,6 +330,12 @@ export function apply(ctx, config = {}) {
       requestBody: 'buffered',
       fetch: async (request) => unpackHttpResponse(request, { cfg, dshHome }),
     });
+    connection.fetch.register({
+      path: PACK_ALL_ROUTE,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => packAllResponse(request, { cfg, dshHome }),
+    });
     routeState.registered = true;
     routeState.error = null;
   };
@@ -355,6 +365,62 @@ export function apply(ctx, config = {}) {
 
   // 插件卸载时等待在跑的任务收敛
   ctx.effect(() => () => Promise.allSettled([...active]));
+}
+
+/** 在 worker 线程里跑打包，避免阻塞 Host 主进程。 */
+function packInWorker(options) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./pack-worker.js', import.meta.url), { workerData: { options } });
+    const done = (fn, value) => {
+      worker.removeAllListeners();
+      worker.terminate().catch(() => {});
+      fn(value);
+    };
+    worker.once('message', (message) => {
+      if (message?.ok) done(resolve, message.result);
+      else done(reject, new Error(message?.error ?? 'worker 未返回结果'));
+    });
+    worker.once('error', (error) => done(reject, error));
+    worker.once('exit', (code) => {
+      if (code !== 0) done(reject, new Error(`打包 worker 退出码 ${code}`));
+    });
+  });
+}
+
+/**
+ * 一键导出全部会话：在 worker 里打包到输出目录，返回路径与统计。
+ * 不把 ZIP 经浏览器传输——全量包可能有数百 MB，写盘 + Finder 定位更实际。
+ * @param request - Fetch Request（可选 JSON：includeMedia / includeJsonl）
+ * @param deps - 插件配置与 DSH 数据目录
+ */
+async function packAllResponse(request, { cfg, dshHome }) {
+  const json = (body, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
+  const body = await request.json().catch(() => ({}));
+  const startedAt = Date.now();
+  try {
+    const result = await packInWorker({
+      dshHome,
+      outDir: cfg.outDir,
+      includeMarkdown: cfg.includeMarkdown,
+      includeLog: cfg.includeLog,
+      includeJsonl: body?.includeJsonl === true,
+      includeMedia: body?.includeMedia !== false,
+      compressionLevel: cfg.compressionLevel,
+    });
+    if (cfg.revealInFinder) reveal(result.zipPath);
+    return json({
+      ok: true,
+      zipPath: result.zipPath,
+      sessions: result.sessions,
+      records: result.records,
+      bytes: result.bytes,
+      mediaCopied: result.mediaCopied,
+      durationMs: Date.now() - startedAt,
+    });
+  } catch (error) {
+    return json({ ok: false, error: error instanceof Error ? error.message : String(error) }, 500);
+  }
 }
 
 /**
@@ -486,6 +552,7 @@ async function handleCommand(invocation, { dshHome, cfg, runPack, runRestore }) 
         `  connection 服务: ${route.connection ? '可用' : '未找到'}`,
         `  下载路由 ${PACK_ROUTE}: ${route.registered ? '已注册' : '未注册'}${route.error ? `（${route.error}）` : ''}`,
         `  导入路由 ${UNPACK_ROUTE}: ${route.registered ? '已注册' : '未注册'}`,
+        `  全量打包路由 ${PACK_ALL_ROUTE}: ${route.registered ? '已注册' : '未注册'}`,
         `  客户端 bundle: ${fs.existsSync(clientPath) ? clientPath : '缺失'}`,
         `  会话数: ${discoverSessions(dshHome).length}`,
       ];

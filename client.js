@@ -23,11 +23,24 @@ window.__ModuleLoader__.load({
     const ROUTE = 'api/session.pack';
     /** 导入路由。 */
     const UNPACK_ROUTE = 'api/session.unpack';
+    /** 全量打包（写盘，不经浏览器）。 */
+    const PACK_ALL_ROUTE = 'api/session.pack-all';
     /** 超过这个体积就不在 JS 里缓冲，改交浏览器下载管理器。 */
     const MAX_BLOB_BYTES = 200 * 1024 * 1024;
 
     function zipFilename(sessionId) {
       return `dsh-session-${String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_')}.zip`;
+    }
+
+    function fmtBytes(n) {
+      const units = ['B', 'KB', 'MB', 'GB'];
+      let i = 0;
+      let value = Number(n) || 0;
+      while (value >= 1024 && i < units.length - 1) {
+        value /= 1024;
+        i++;
+      }
+      return `${value.toFixed(value < 10 && i > 0 ? 1 : 0)} ${units[i]}`;
     }
 
     function messageOf(error) {
@@ -202,11 +215,38 @@ window.__ModuleLoader__.load({
 
     /** 设置页「会话导入」tab：上传 ZIP 或填本机路径，交给 Host 还原。 */
     function createImportTab() {
-      return function SessionImportTab() {
+      return function SessionPackTab() {
         const [path, setPath] = React.useState('');
         const [overwrite, setOverwrite] = React.useState(false);
         const [state, setState] = React.useState({ kind: 'idle', text: null });
         const fileRef = React.useRef(null);
+
+        // ---- 导出全部会话
+        const [includeMedia, setIncludeMedia] = React.useState(true);
+        const [includeJsonl, setIncludeJsonl] = React.useState(false);
+        const [exportState, setExportState] = React.useState({ kind: 'idle', text: null });
+
+        const exportAll = async () => {
+          setExportState({ kind: 'busy', text: '正在打包全部会话，100+ 个会话可能需要约 1 分钟…' });
+          try {
+            const response = await fetch(PACK_ALL_ROUTE, {
+              method: 'POST',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ includeMedia, includeJsonl }),
+            });
+            const payload = await response.json().catch(() => null);
+            if (!response.ok || !payload?.ok) throw new Error(payload?.error ?? `HTTP ${response.status}`);
+            setExportState({
+              kind: 'done',
+              text: `已导出 ${payload.sessions} 个会话（${payload.records} 条记录，${fmtBytes(payload.bytes)}），耗时 ${(payload.durationMs / 1000).toFixed(1)}s`,
+              detail: payload.zipPath,
+            });
+          } catch (error) {
+            setExportState({ kind: 'error', text: messageOf(error) });
+          }
+        };
 
         const applyResult = (payload) => {
           if (!payload?.ok && payload?.error) {
@@ -260,7 +300,42 @@ window.__ModuleLoader__.load({
         return h(
           'div',
           { className: 'dsp-tab' },
-          h('h3', { className: 'dsp-tab-title' }, '会话导入'),
+          h('h3', { className: 'dsp-tab-title' }, '导出全部会话'),
+          h(
+            'p',
+            { className: 'dsp-tab-hint' },
+            '把所有会话打成一个 ZIP，写入本机输出目录并在 Finder 中选中。不走浏览器下载——全量包可能有数百 MB。',
+          ),
+          h(
+            'div',
+            { className: 'dsp-tab-row' },
+            h(
+              'button',
+              { type: 'button', className: 'dsp-btn dsp-btn-primary', disabled: exportState.kind === 'busy', onClick: exportAll },
+              '导出全部会话',
+            ),
+            h(
+              'label',
+              { className: 'dsp-check' },
+              h('input', { type: 'checkbox', checked: includeMedia, onChange: (e) => setIncludeMedia(e.target.checked) }),
+              '包含图片附件',
+            ),
+            h(
+              'label',
+              { className: 'dsp-check' },
+              h('input', { type: 'checkbox', checked: includeJsonl, onChange: (e) => setIncludeJsonl(e.target.checked) }),
+              '包含解压 JSONL（体积约 4 倍）',
+            ),
+          ),
+          exportState.kind === 'idle'
+            ? null
+            : h(
+                'div',
+                { className: exportState.kind === 'error' ? 'dsp-result dsp-result-error' : 'dsp-result' },
+                exportState.text,
+                exportState.detail ? h('pre', { className: 'dsp-detail' }, exportState.detail) : null,
+              ),
+          h('h3', { className: 'dsp-tab-title' }, '导入会话'),
           h(
             'p',
             { className: 'dsp-tab-hint' },
@@ -346,7 +421,7 @@ window.__ModuleLoader__.load({
               name: 'settings.plugins.tab',
               id: 'session-pack.import',
               order: 20,
-              label: () => '会话导入',
+              label: () => '会话打包',
             },
             createImportTab(),
           ),
