@@ -218,6 +218,7 @@ window.__ModuleLoader__.load({
       return function SessionPackTab() {
         const [path, setPath] = React.useState('');
         const [overwrite, setOverwrite] = React.useState(false);
+        const [targetCwd, setTargetCwd] = React.useState('');
         const [state, setState] = React.useState({ kind: 'idle', text: null });
         const fileRef = React.useRef(null);
 
@@ -283,7 +284,10 @@ window.__ModuleLoader__.load({
         const importFile = async (file) => {
           if (!file) return;
           const bytes = await file.arrayBuffer();
-          const url = overwrite ? `${UNPACK_ROUTE}?overwrite=1` : UNPACK_ROUTE;
+          const params = [];
+          if (overwrite) params.push('overwrite=1');
+          if (targetCwd.trim()) params.push(`targetCwd=${encodeURIComponent(targetCwd.trim())}`);
+          const url = params.length ? `${UNPACK_ROUTE}?${params.join('&')}` : UNPACK_ROUTE;
           await post({ url, headers: { 'content-type': 'application/zip' }, body: bytes });
         };
 
@@ -293,7 +297,10 @@ window.__ModuleLoader__.load({
             setState({ kind: 'error', text: '请填写 ZIP 的本机路径' });
             return;
           }
-          return post({ headers: { 'content-type': 'application/json' }, body: JSON.stringify({ zipPath: value, overwrite }) });
+          return post({
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ zipPath: value, overwrite, targetCwd: targetCwd.trim() || undefined }),
+          });
         };
 
         const busy = state.kind === 'busy';
@@ -378,6 +385,22 @@ window.__ModuleLoader__.load({
               onChange: (e) => setPath(e.target.value),
             }),
             h('button', { type: 'button', className: 'dsp-btn', disabled: busy, onClick: importPath }, '从路径导入'),
+          ),
+          h(
+            'div',
+            { className: 'dsp-tab-row' },
+            h('input', {
+              type: 'text',
+              className: 'dsp-input',
+              placeholder: '导入到本机工作区（留空则沿用包内原路径）',
+              value: targetCwd,
+              onChange: (e) => setTargetCwd(e.target.value),
+            }),
+          ),
+          h(
+            'p',
+            { className: 'dsp-tab-hint' },
+            '跨机器导入务必填写：包内记录的是原机器的目录，本机不存在时要么无法创建、要么会话不归组。填了就会把会话改挂到这个目录。',
           ),
           busy || state.kind === 'error' || state.kind === 'done'
             ? h(

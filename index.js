@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { Worker } from 'node:worker_threads';
+import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
@@ -262,6 +263,7 @@ export function apply(ctx, config = {}) {
         routeError: diagnostics.route.error,
         clientBundle: fs.existsSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'client.js')),
         sessions: discoverSessions(dshHome).length,
+        zstdCompress: typeof zlib.zstdCompressSync === 'function' ? 'native' : 'raw-block-fallback',
         platform: process.platform,
       }),
     }),
@@ -454,6 +456,7 @@ async function unpackHttpResponse(request, { cfg, dshHome }) {
         dshHome,
         overwrite: body.overwrite === true,
         dryRun: body.dryRun === true,
+        targetCwd: typeof body.targetCwd === 'string' && body.targetCwd.trim() ? body.targetCwd.trim() : undefined,
         createWorkspaceDirs: cfg.createWorkspaceDirs,
       });
       return json(summarize(r));
@@ -463,10 +466,18 @@ async function unpackHttpResponse(request, { cfg, dshHome }) {
     if (!bytes.length) return json({ ok: false, error: '请求体为空' }, 400);
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-unpack-'));
     const file = path.join(work, 'upload.zip');
-    const overwrite = new URL(request.url).searchParams.get('overwrite') === '1';
+    const uploadParams = new URL(request.url).searchParams;
+    const overwrite = uploadParams.get('overwrite') === '1';
+    const uploadTargetCwd = uploadParams.get('targetCwd') ?? undefined;
     try {
       fs.writeFileSync(file, bytes);
-      const r = await restore({ zipPath: file, dshHome, overwrite, createWorkspaceDirs: cfg.createWorkspaceDirs });
+      const r = await restore({
+        zipPath: file,
+        dshHome,
+        overwrite,
+        targetCwd: uploadTargetCwd,
+        createWorkspaceDirs: cfg.createWorkspaceDirs,
+      });
       return json(summarize(r));
     } finally {
       fs.rmSync(work, { recursive: true, force: true });

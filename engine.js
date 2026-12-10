@@ -10,6 +10,7 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { zipDirectoryToFile, unzipToDirectory } from './zip.js';
+import { zstdStore } from './zstd-store.js';
 
 export const ENGINE_VERSION = '1.0.0';
 
@@ -499,7 +500,8 @@ export function sessionLogPath(dshHome, cwd, id, version) {
  * @param {string} options.zipPath
  * @param {string} [options.dshHome]
  * @param {boolean} [options.overwrite=false]
- * @param {boolean} [options.createWorkspaceDirs=true]
+ * @param {boolean} [options.createWorkspaceDirs=true] - 创建失败只记警告，不中断导入
+ * @param {string} [options.targetCwd] - 把会话改挂到本机这个工作区（跨机器导入用）
  * @param {boolean} [options.dryRun=false]
  */
 export async function restore(options) {
@@ -511,6 +513,7 @@ export async function restore(options) {
   const overwrite = options.overwrite === true;
   const createDirs = options.createWorkspaceDirs !== false;
   const dryRun = options.dryRun === true;
+  const targetCwd = typeof options.targetCwd === 'string' && options.targetCwd.trim() ? path.resolve(options.targetCwd.trim()) : null;
   const staging = isDirectory ? zipPath : fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-restore-'));
   const result = {
     zipPath,
@@ -522,6 +525,8 @@ export async function restore(options) {
     attachments: { copied: 0, skipped: 0, mismatched: 0 },
     workspaces: [],
     warnings: [],
+    targetCwd,
+    remapped: 0,
     dryRun,
   };
 
@@ -574,31 +579,62 @@ export async function restore(options) {
         continue;
       }
       const id = header.id;
-      const cwd = header.cwd ?? entry.cwd ?? null;
+      const originalCwd = header.cwd ?? entry.cwd ?? null;
+      let cwd = originalCwd;
+      let payloadText = text;
+
+      // 跨机器导入：只改首行的 cwd（id/版本/事件都不变），把会话挂到本机工作区
+      if (targetCwd && originalCwd !== targetCwd) {
+        const rewritten = JSON.stringify({ ...header, cwd: targetCwd });
+        payloadText = nl < 0 ? rewritten : rewritten + text.slice(nl);
+        cwd = targetCwd;
+        result.remapped++;
+      }
+
       const version = typeof header.version === 'number' ? header.version : 4;
       const target = sessionLogPath(dshHome, cwd, id, version);
 
-      if (!isZstd) {
-        const zstd = recompress(text);
+      // 原始日志只在"输入不是 zstd"或"头字段被改写"时重新压缩
+      if (!isZstd || payloadText !== text) {
+        const zstd = recompress(payloadText);
         if (!zstd) {
-          result.failed.push({ id, reason: '压缩包内只有解压后的 JSONL，且当前 Node 不支持 zstd 压缩' });
+          result.failed.push({ id, reason: '当前运行环境不支持 zstd 压缩，无法写入/改写会话日志' });
           continue;
         }
         buf = zstd;
       }
 
-      const exists = fs.existsSync(target.file);
-      if (exists && !overwrite) {
-        result.skipped.push({ id, reason: '目标已存在（加 overwrite 可覆盖）', path: target.file });
+      // 同一个 id 可能落在别的 slug 目录下（例如上次用了不同的 targetCwd），
+      // 只比对目标路径会产生重复会话，因此按 id 跨工作区检测。
+      const copies = findSessionCopies(dshHome, id, version);
+      const exists = copies.includes(target.file);
+      if (copies.length && !overwrite) {
+        result.skipped.push({ id, reason: '已存在（加 overwrite 可覆盖或迁移）', path: copies[0] });
         continue;
       }
       if (!dryRun) {
-        fs.mkdirSync(target.dir, { recursive: true });
+        try {
+          fs.mkdirSync(target.dir, { recursive: true });
+        } catch (error) {
+          result.failed.push({ id, reason: `无法创建会话目录（${error.code ?? error.message}）：${target.dir}` });
+          continue;
+        }
         fs.writeFileSync(target.file, buf);
       }
+      // 工作区目录只用于归组：建不出来不该让导入失败（新机器上原路径常常不可创建）
       if (cwd && !fs.existsSync(cwd)) {
-        if (createDirs && !dryRun) fs.mkdirSync(cwd, { recursive: true });
-        result.warnings.push(`工作区目录不存在${createDirs && !dryRun ? '，已创建' : ''}：${cwd}`);
+        if (createDirs && !dryRun) {
+          try {
+            fs.mkdirSync(cwd, { recursive: true });
+            result.warnings.push(`工作区目录不存在，已创建：${cwd}`);
+          } catch (error) {
+            result.warnings.push(
+              `工作区目录不存在且无法创建（${error.code ?? error.message}），该会话将不归组：${cwd}。可用 targetCwd 指定本机工作区后重试。`,
+            );
+          }
+        } else {
+          result.warnings.push(`工作区目录不存在：${cwd}`);
+        }
       }
       let recordCount = 0;
       for (let i = 0, ln = 0; i <= text.length; i++) {
@@ -607,7 +643,23 @@ export async function restore(options) {
           ln = i + 1;
         }
       }
-      result.restored.push({ id, cwd, path: target.file, replaced: exists, records: recordCount });
+      // overwrite 且换到了新位置：删掉旧副本，避免同一 id 出现两份
+      let copiesRemoved = 0;
+      if (overwrite && !dryRun) {
+        for (const other of copies) {
+          if (other === target.file) continue;
+          try {
+            fs.rmSync(other, { force: true });
+            copiesRemoved++;
+            const dir = path.dirname(other);
+            if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+          } catch (error) {
+            result.warnings.push(`旧副本删除失败（${error.code ?? error.message}）：${other}`);
+          }
+        }
+      }
+
+      result.restored.push({ id, cwd, originalCwd, remapped: originalCwd !== cwd, path: target.file, replaced: exists, records: recordCount, copiesRemoved });
       if (cwd && !result.workspaces.includes(cwd)) result.workspaces.push(cwd);
     }
 
@@ -648,6 +700,26 @@ export async function restore(options) {
   }
 }
 
+/**
+ * 列出某个会话 id 在 sessions 根下所有工作区里的日志路径。
+ * @param {string} dshHome - DSH 数据目录
+ * @param {string} id - 会话 id
+ * @param {number} version - 会话格式版本
+ * @returns {string[]} 现有的日志文件路径
+ */
+function findSessionCopies(dshHome, id, version) {
+  const root = path.join(resolveDshHome(dshHome), 'sessions');
+  const dirName = encodeSegment(id);
+  const fileName = version === 4 ? 'session.v4.jsonl.zstd' : `session.v${version}.jsonl.zstd`;
+  const found = [];
+  if (!fs.existsSync(root)) return found;
+  for (const slug of fs.readdirSync(root)) {
+    const candidate = path.join(root, slug, dirName, fileName);
+    if (fs.existsSync(candidate)) found.push(candidate);
+  }
+  return found;
+}
+
 async function unzipTo(zipPath, staging) {
   return unzipToDirectory(zipPath, staging);
 }
@@ -678,13 +750,22 @@ function tryReadHeader(file) {
   }
 }
 
+/**
+ * 把文本编码成 zstd 帧。优先用 Node 自带的 zstd 压缩；运行环境没有该能力时
+ * （例如部分 Electron/旧 Node）退回零依赖的 Raw block 编码——格式合法、只是不压缩。
+ * @param {string} text - 会话日志文本（JSONL）
+ * @returns {Buffer} 合法的单帧 zstd 数据
+ */
 function recompress(text) {
-  if (typeof zlib.zstdCompressSync !== 'function') return null;
-  try {
-    return zlib.zstdCompressSync(Buffer.from(text, 'utf8'));
-  } catch {
-    return null;
+  const body = Buffer.from(text, 'utf8');
+  if (typeof zlib.zstdCompressSync === 'function') {
+    try {
+      return zlib.zstdCompressSync(body);
+    } catch {
+      /* 落到 Raw block 编码 */
+    }
   }
+  return zstdStore(body);
 }
 
 export async function listRestorable(zipPath) {

@@ -13,7 +13,7 @@ import path from 'node:path';
 import { pack, restore, listZips, listRestorable, fmtBytes, resolveDshHome } from './engine.js';
 
 function parse(argv) {
-  const valueFlags = new Set(['--out', '--dsh-home', '--workspace']);
+  const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-cwd']);
   const flags = new Set();
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
@@ -33,7 +33,8 @@ const USAGE = `dsh-session-pack —— 把 DSH 会话打包成 ZIP，或从 ZIP 
 
   dsh-session-pack pack [--all] [--workspace <工作区slug子串>] [<会话id或前缀...>]
                         [--out <输出目录>] [--raw] [--no-media]
-  dsh-session-pack restore <zip> [--dsh-home <DSH目录>] [--overwrite] [--dry-run]
+  dsh-session-pack restore <zip|目录> [--dsh-home <DSH目录>] [--target-cwd <工作区>]
+                            [--overwrite] [--dry-run]
   dsh-session-pack peek <zip>
   dsh-session-pack list [--out <目录>]
 
@@ -74,7 +75,13 @@ async function main() {
       process.stderr.write('用法：dsh-session-pack restore <zip> [--overwrite] [--dry-run]\n');
       return 2;
     }
-    const r = await restore({ zipPath, dshHome, overwrite: cli.flags.has('--overwrite'), dryRun: cli.flags.has('--dry-run') });
+    const r = await restore({
+      zipPath,
+      dshHome,
+      overwrite: cli.flags.has('--overwrite'),
+      dryRun: cli.flags.has('--dry-run'),
+      targetCwd: cli.get('--target-cwd'),
+    });
     process.stdout.write(`${r.dryRun ? '演练' : '还原'}完成：${r.restored.length} 个会话，跳过 ${r.skipped.length}，失败 ${r.failed.length}\n`);
     for (const s of r.restored.slice(0, 10)) process.stdout.write(`  • ${s.id}${s.cwd ? ` → ${s.cwd}` : ''}${s.replaced ? '（覆盖）' : ''}\n`);
     if (r.restored.length > 10) process.stdout.write(`  … 另外 ${r.restored.length - 10} 个\n`);
