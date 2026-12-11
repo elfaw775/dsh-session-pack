@@ -125,6 +125,55 @@ function summarizeRestore(r) {
 }
 
 /**
+ * 取得工作区注册表服务（DSH 的 `ctx.workspaceRegistry`）。
+ * @param ctx - Host 插件上下文
+ * @returns 注册表服务或 null
+ */
+function resolveWorkspaceRegistry(ctx) {
+  for (const attempt of [() => (typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : null), () => Reflect.get(ctx, 'workspaceRegistry')]) {
+    try {
+      const candidate = attempt();
+      if (candidate && typeof candidate.list === 'function') return candidate;
+    } catch {
+      /* 该部署没有工作区功能 */
+    }
+  }
+  return null;
+}
+
+/**
+ * 把会话挂进它 cwd 对应的已注册工作区（走 DSH 官方 API，顺带用 DSH 的读取器校验会话头）。
+ * @param ctx - Host 上下文
+ * @param sessionId - 会话 id
+ * @returns 结果描述
+ */
+async function attachSessionToWorkspace(ctx, sessionId, dshHome) {
+  const registry = resolveWorkspaceRegistry(ctx);
+  if (!registry) return { ok: false, error: '当前部署没有工作区注册表（workspaceRegistry）' };
+  const workspaces = registry.list();
+  for (const workspace of workspaces) {
+    const ids = workspace.sessionIds ?? [];
+    if (ids.includes(sessionId)) return { ok: true, workspace: workspace.path, already: true };
+  }
+  // 按会话头里的 cwd 找目标工作区
+  let cwd = null;
+  try {
+    const file = discoverSessions(dshHome).find((s) => s.id === sessionId)?.file;
+    cwd = file ? readLog(file).records[0]?.cwd ?? null : null;
+  } catch {
+    cwd = null;
+  }
+  const target = cwd ? workspaces.find((w) => w.path === cwd) : undefined;
+  if (!target) return { ok: false, error: `找不到与会话 cwd 匹配的工作区（cwd=${cwd ?? '未知'}）` };
+  try {
+    await target.attachSession(sessionId);
+    return { ok: true, workspace: target.path, already: false };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
  * 猜一个"本机可写的工作区"作为导入默认值：优先 DSH 自己的默认工作区，
  * 其次用户主目录。仅用于界面预填，不会被自动套用。
  * @param {string} dshHome
@@ -268,6 +317,22 @@ export function apply(ctx, config = {}) {
           titles: (r.titles ?? []).slice(0, 20),
         };
       },
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: 'attach_session',
+      description:
+        'Attach an imported session to the registered workspace whose path equals the session header cwd, using the Workspace registry API (which also validates the log through DSH\'s own reader). Use it after importing a session from another tool so it appears in the sidebar.',
+      parameters: {
+        sessionId: { type: 'string', required: true, description: 'Session id to attach.' },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+      },
+      execute: async (args) => attachSessionToWorkspace(ctx, args.sessionId, dshHome),
     }),
   );
 
@@ -633,6 +698,19 @@ async function handleCommand(invocation, { dshHome, cfg, runPack, runRestore }) 
   const sub = (words[0] ?? '').toLowerCase();
 
   try {
+    if (sub === 'attach') {
+      const target = words[1];
+      if (!target) return fail('用法：/pack attach <会话id>');
+      const matches = matchSessions(dshHome, target);
+      if (!matches.length) return fail(`找不到会话：${target}`);
+      const lines = [];
+      for (const m of matches.slice(0, 5)) {
+        const result = await attachSessionToWorkspace(ctx, m.id, dshHome);
+        lines.push(result.ok ? `✅ ${m.id} → ${result.workspace}${result.already ? '（本来就已挂载）' : ''}` : `❌ ${m.id} — ${result.error}`);
+      }
+      return ok(lines.join('\n'));
+    }
+
     if (sub === 'repair' || sub === 'fix') {
       const report = repairSessionLogs({ dshHome, dryRun: flags.has('--dry-run') });
       const lines = [
