@@ -20,11 +20,22 @@ const requireBuiltin = createRequire(import.meta.url);
 // ---------------------------------------------------------------- 工具
 
 /** 把各家 message.content（字符串或块数组）压平成 { text, thinking }。 */
+/** 各家工具调用块的类型名。 */
+const TOOL_CALL_TYPES = new Set(['toolCall', 'tool_call', 'tool_use', 'tool-call']);
+/** 各家工具结果块的类型名。 */
+const TOOL_RESULT_TYPES = new Set(['tool_result', 'toolResult', 'tool-result']);
+
+/**
+ * 解析 message.content：字符串或块数组 → { text, thinking, toolCalls, toolResults }。
+ * 工具调用的 arguments 统一序列化成 JSON 字符串（DSH 的 tool-call 块就是这么存的）。
+ */
 export function flattenContent(content) {
-  if (typeof content === 'string') return { text: content, thinking: '' };
-  if (!Array.isArray(content)) return { text: '', thinking: '' };
+  if (typeof content === 'string') return { text: content, thinking: '', toolCalls: [], toolResults: [] };
+  if (!Array.isArray(content)) return { text: '', thinking: '', toolCalls: [], toolResults: [] };
   let text = '';
   let thinking = '';
+  const toolCalls = [];
+  const toolResults = [];
   for (const block of content) {
     if (!block || typeof block !== 'object') continue;
     const type = block.type;
@@ -32,9 +43,24 @@ export function flattenContent(content) {
       text += (block.text ?? '') + '\n';
     } else if (type === 'thinking' || type === 'reasoning') {
       thinking += (block.thinking ?? block.text ?? '') + '\n';
+    } else if (TOOL_CALL_TYPES.has(type)) {
+      const args = block.arguments ?? block.input ?? {};
+      toolCalls.push({
+        id: block.id ?? block.toolUseId ?? cryptoRandomId(),
+        name: block.name ?? block.toolName ?? 'tool',
+        arguments: typeof args === 'string' ? args : JSON.stringify(args),
+      });
+    } else if (TOOL_RESULT_TYPES.has(type)) {
+      const body = typeof block.content === 'string' ? block.content : flattenContent(block.content).text;
+      toolResults.push({ callId: block.tool_use_id ?? block.toolCallId ?? block.id ?? null, text: body, isError: block.is_error === true || block.isError === true });
     }
   }
-  return { text: text.trim(), thinking: thinking.trim() };
+  return { text: text.trim(), thinking: thinking.trim(), toolCalls, toolResults };
+}
+
+/** 生成一个稳定的伪 id（没有 crypto 依赖）。 */
+function cryptoRandomId() {
+  return `call_${Math.random().toString(36).slice(2, 12)}`;
 }
 
 function toMs(value) {
@@ -142,10 +168,23 @@ export function readOpenClawDb(dbPath) {
         }
         if (rec.type === 'message' && rec.message) {
           const role = rec.message.role;
-          const { text, thinking } = flattenContent(rec.message.content);
-          if (role === 'user' && text) ir.messages.push({ role: 'user', text, thinking: '', ts: toMs(rec.timestamp ?? rec.message.timestamp) });
-          else if (role === 'assistant' && (text || thinking)) {
-            ir.messages.push({ role: 'assistant', text, thinking, ts: toMs(rec.timestamp ?? rec.message.timestamp) });
+          const { text, thinking, toolCalls, toolResults } = flattenContent(rec.message.content);
+          const ts = toMs(rec.timestamp ?? rec.message.timestamp);
+          if (role === 'user' && text) ir.messages.push({ role: 'user', text, thinking: '', ts });
+          else if (role === 'assistant' && (text || thinking || toolCalls.length)) {
+            ir.messages.push({ role: 'assistant', text, thinking, toolCalls, ts });
+          } else if (role === 'toolResult') {
+            const body = text || flattenContent(rec.message.content).text;
+            ir.messages.push({
+              role: 'tool',
+              callId: rec.message.toolCallId ?? rec.message.toolName ?? null,
+              text: body,
+              isError: rec.message.isError === true,
+              ts,
+            });
+          }
+          for (const result of toolResults) {
+            ir.messages.push({ role: 'tool', callId: result.callId, text: result.text, isError: result.isError, ts });
           }
           continue;
         }
@@ -207,10 +246,12 @@ export function readPiSessions(root = path.join(os.homedir(), '.pi', 'agent', 's
       }
       if (rec.type === 'message' && rec.message) {
         const role = rec.message.role;
-        const { text: body, thinking } = flattenContent(rec.message.content);
+        const { text: body, thinking, toolCalls, toolResults } = flattenContent(rec.message.content);
         const ts = toMs(rec.timestamp ?? rec.message.timestamp);
         if (role === 'user' && body) ir.messages.push({ role: 'user', text: body, thinking: '', ts });
-        else if (role === 'assistant' && (body || thinking)) ir.messages.push({ role: 'assistant', text: body, thinking, ts });
+        else if (role === 'assistant' && (body || thinking || toolCalls.length)) ir.messages.push({ role: 'assistant', text: body, thinking, toolCalls, ts });
+        else if (role === 'toolResult') ir.messages.push({ role: 'tool', callId: rec.message.toolCallId ?? null, text: body, isError: rec.message.isError === true, ts });
+        for (const r2 of toolResults) ir.messages.push({ role: 'tool', callId: r2.callId, text: r2.text, isError: r2.isError, ts });
       }
     }
     if (!ir.startedAt) ir.startedAt = Date.now();
@@ -267,9 +308,12 @@ export function readClaudeCodeSessions(root = path.join(os.homedir(), '.claude',
       if (!ir.startedAt && rec.timestamp) ir.startedAt = toMs(rec.timestamp);
       if (rec.type !== 'user' && rec.type !== 'assistant') continue;
       const message = rec.message ?? {};
-      const { text, thinking } = flattenContent(message.content);
-      if (rec.type === 'user' && text) ir.messages.push({ role: 'user', text, thinking: '', ts: toMs(rec.timestamp) });
-      else if (rec.type === 'assistant' && (text || thinking)) ir.messages.push({ role: 'assistant', text, thinking, ts: toMs(rec.timestamp) });
+      const { text, thinking, toolCalls, toolResults } = flattenContent(message.content);
+      const ts = toMs(rec.timestamp);
+      // 只有工具结果的 user 记录不算真正的用户发言
+      if (rec.type === 'user' && text) ir.messages.push({ role: 'user', text, thinking: '', ts });
+      else if (rec.type === 'assistant' && (text || thinking || toolCalls.length)) ir.messages.push({ role: 'assistant', text, thinking, toolCalls, ts });
+      for (const r2 of toolResults) ir.messages.push({ role: 'tool', callId: r2.callId, text: r2.text, isError: r2.isError, ts });
     }
     if (!ir.messages.length) continue;
     if (!ir.startedAt) ir.startedAt = Date.now();

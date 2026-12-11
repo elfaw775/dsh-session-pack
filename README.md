@@ -350,3 +350,21 @@ turn/start → step/start → user/message → assistant/message → step/end
 
 实测：3 条 OpenClaw 会话重新生成后 `第一帧=✅ 语法=✅`（例如 91 条记录：
 3 turn/start ↔ 3 turn/end、26 step/start ↔ 26 step/end）。
+
+## 1.5.0 —— 搬运工具调用
+
+之前只搬文本与思考，工具调用被丢掉，导入后的会话里看不到任何 `tool/call`。现在按 DSH 的格式补齐：
+
+- assistant 消息内容里追加 `tool-call` 块（`{type:'tool-call', id, name, arguments}`，arguments 序列化为 JSON 字符串）
+- 每次调用再写一条 `tool/call` 事件（`{turn, step, callId, name, arguments}`）
+- 对应的结果写 `tool/result` 事件，`sourceEventSeqs` 指向该 `tool/call` 的 seq
+- 只认本步内出现过的调用；孤立的工具结果直接丢弃（无处归属）
+- 各家块类型都已适配：`toolCall` / `tool_call` / `tool_use`，结果 `tool_result` / `toolResult`
+
+实测：
+
+| 来源 | 记录 | 工具调用/结果 | 校验 |
+| --- | --- | --- | --- |
+| OpenClaw（888 条消息） | 1,616 | 230 / 230 | 第一帧 ✅ 语法 ✅ |
+| OpenClaw（小会话） | 125 | 17 / 17 | ✅ |
+| Claude Code（含 tool_use） | 256 | 27 / 27 | ✅ |

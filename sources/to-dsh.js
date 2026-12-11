@@ -107,6 +107,8 @@ export function toDshRecords(ir) {
   let turnOpen = false;
   let stepOpen = false;
   let stepHasAssistant = false;
+  /** 本步内 callId → tool/call 的 seq，用于 tool/result 的 sourceEventSeqs。 */
+  const pendingCalls = new Map();
 
   const closeStep = (at) => {
     if (!stepOpen) return;
@@ -150,6 +152,33 @@ export function toDshRecords(ir) {
       });
       continue;
     }
+    if (message.role === 'tool') {
+      // 只认本步里出现过的调用；孤立的工具结果无处归属，丢弃
+      const callSeq = message.callId ? pendingCalls.get(message.callId) : null;
+      if (callSeq === undefined || callSeq === null) continue;
+      pendingCalls.delete(message.callId);
+      records.push({
+        type: 'tool/result',
+        seq: seq++,
+        time,
+        data: {
+          turn,
+          step,
+          message: {
+            role: 'tool',
+            source: { kind: 'tool', callId: message.callId },
+            toolCallId: message.callId,
+            content: [{ type: 'text', text: String(message.text ?? '') }],
+            isError: message.isError === true,
+            id: crypto.randomUUID(),
+          },
+        },
+        sourceEventSeqs: [callSeq],
+        surfaceOp: 'append',
+      });
+      continue;
+    }
+
     if (message.role !== 'assistant') continue;
 
     if (!turnOpen) openTurn(time);
@@ -165,6 +194,10 @@ export function toDshRecords(ir) {
     const content = [];
     if (message.thinking) content.push({ type: 'reasoning', text: message.thinking });
     if (message.text) content.push({ type: 'text', text: message.text });
+    const calls = Array.isArray(message.toolCalls) ? message.toolCalls : [];
+    for (const call of calls) {
+      content.push({ type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments });
+    }
     records.push({
       type: 'assistant/message',
       seq: seq++,
@@ -183,7 +216,14 @@ export function toDshRecords(ir) {
       },
       surfaceOp: 'append',
     });
+    // 每个工具调用单独记一条 tool/call，供随后的 tool/result 引用
+    for (const call of calls) {
+      const callSeq = seq++;
+      records.push({ type: 'tool/call', seq: callSeq, time, data: { turn, step, callId: call.id, name: call.name, arguments: call.arguments } });
+      if (!pendingCalls.has(call.id)) pendingCalls.set(call.id, callSeq);
+    }
     stepHasAssistant = true;
+    continue;
   }
   closeTurn(records[records.length - 1]?.time ?? createdAt);
   return records;
