@@ -328,3 +328,25 @@ dsh-session-pack import --source claude-code --session <id> --cwd <工作区>
 
 验证：本机从 OpenClaw 74 MB 库里转出 8 个会话，8/8 通过第一帧校验与 seq 连续性；
 其中最大一个 888 条记录（58 用户 / 326 助手）。
+
+## 1.4.1 —— 修正 turn/step 嵌套
+
+DSH 读取导入的会话时报：
+
+```
+SessionFormatError: step/start does not match the open turn and next step
+```
+
+原因是同一轮里写第二个 `step/start` 之前没有先 `step/end`。已修正为严格闭合：
+
+```
+turn/start → step/start → user/message → assistant/message → step/end
+           → step/start → assistant/message → step/end → … → turn/end
+```
+
+同时新增 `checkDshGrammar()`：写盘前自查 seq 连续、turn/step 编号连续、
+`step/start` 不得嵌套、`turn/end` 前必须 `step/end`、轮次外只允许会话级元事件。
+不过关直接报错、不写文件。
+
+实测：3 条 OpenClaw 会话重新生成后 `第一帧=✅ 语法=✅`（例如 91 条记录：
+3 turn/start ↔ 3 turn/end、26 step/start ↔ 26 step/end）。

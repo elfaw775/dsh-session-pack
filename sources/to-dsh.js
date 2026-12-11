@@ -20,6 +20,70 @@ const MODEL = 'imported';
  * @param {object} ir - { id, cwd, startedAt, messages }
  * @returns {object[]} 记录数组（首条为 session 头）
  */
+/**
+ * 按 DSH 的 turn/step 嵌套规则自查事件序列，避免写出"能解析但语义非法"的日志。
+ * 规则：turn/start 前不得有未闭合的轮次；step/start 必须在已开轮次且无未闭合 step 时出现；
+ * step/end 必须有对应 step；turn/end 前必须先 step/end；turn/step 编号必须连续。
+ * @param {object[]} records
+ * @returns {{ok: boolean, reason?: string}}
+ */
+/** 合法的"轮次外"事件：会话级元数据，真实日志里就出现在 turn 之前或之间。 */
+const TURN_FREE_EVENTS = new Set([
+  'permission/preset',
+  'sandbox/mode',
+  'approval/policy',
+  'session/title',
+  'agent-preset/selected',
+  'model/selection',
+  'session/end-seed',
+]);
+
+export function checkDshGrammar(records) {
+  let seqExpected = 0;
+  let turn = 0;
+  let step = 0;
+  let turnOpen = false;
+  let stepOpen = false;
+  for (const r of records) {
+    if (r.type === 'session') continue;
+    if (typeof r.seq !== 'number' || r.seq !== seqExpected) {
+      return { ok: false, reason: `seq 不连续：期望 ${seqExpected}，实际 ${r.seq}（${r.type}）` };
+    }
+    seqExpected += 1;
+    switch (r.type) {
+      case 'turn/start':
+        if (turnOpen || stepOpen) return { ok: false, reason: 'turn/start 出现在未闭合的轮次里' };
+        if (r.data.turn !== turn + 1) return { ok: false, reason: `turn 编号不连续：期望 ${turn + 1}，实际 ${r.data.turn}` };
+        turn = r.data.turn;
+        turnOpen = true;
+        break;
+      case 'step/start':
+        if (!turnOpen) return { ok: false, reason: 'step/start 出现在没有打开轮次的时候' };
+        if (stepOpen) return { ok: false, reason: 'step/start 出现在未闭合的 step 里' };
+        if (r.data.step !== step + 1) return { ok: false, reason: `step 编号不连续：期望 ${step + 1}，实际 ${r.data.step}` };
+        if (r.data.turn !== turn) return { ok: false, reason: `step 的 turn 不匹配：期望 ${turn}，实际 ${r.data.turn}` };
+        step = r.data.step;
+        stepOpen = true;
+        break;
+      case 'step/end':
+        if (!stepOpen) return { ok: false, reason: 'step/end 没有对应的 step/start' };
+        if (r.data.step !== step || r.data.turn !== turn) return { ok: false, reason: 'step/end 与当前 step 不匹配' };
+        stepOpen = false;
+        break;
+      case 'turn/end':
+        if (!turnOpen) return { ok: false, reason: 'turn/end 没有对应的 turn/start' };
+        if (stepOpen) return { ok: false, reason: 'turn/end 之前还有未闭合的 step' };
+        turnOpen = false;
+        step = 0;
+        break;
+      default:
+        if (!TURN_FREE_EVENTS.has(r.type) && !turnOpen) return { ok: false, reason: `${r.type} 出现在轮次之外` };
+    }
+  }
+  if (turnOpen || stepOpen) return { ok: false, reason: '日志结束时仍有未闭合的 turn/step' };
+  return { ok: true };
+}
+
 export function toDshRecords(ir) {
   const sessionId = `session-${String(ir.id).replace(/^session-/, '')}`;
   const createdAt = Number.isFinite(ir.startedAt) ? ir.startedAt : Date.now();
@@ -40,23 +104,38 @@ export function toDshRecords(ir) {
   let seq = 3;
   let turn = 0;
   let step = 0;
-  let open = false;
+  let turnOpen = false;
+  let stepOpen = false;
+  let stepHasAssistant = false;
 
-  const closeTurn = (at) => {
-    if (!open) return;
+  const closeStep = (at) => {
+    if (!stepOpen) return;
     records.push({ type: 'step/end', seq: seq++, time: at, data: { turn, step } });
+    stepOpen = false;
+  };
+  const closeTurn = (at) => {
+    if (!turnOpen) return;
+    closeStep(at);
     records.push({ type: 'turn/end', seq: seq++, time: at, data: { turn, reason: { kind: 'completed' } } });
-    open = false;
+    turnOpen = false;
+  };
+  const openTurn = (at) => {
+    turn += 1;
+    step = 1;
+    records.push({ type: 'turn/start', seq: seq++, time: at, data: { turn } });
+    turnOpen = true;
+    stepOpen = false;
+    stepHasAssistant = false;
+    records.push({ type: 'step/start', seq: seq++, time: at, data: { turn, step } });
+    stepOpen = true;
+    stepHasAssistant = false;
   };
 
   for (const message of ir.messages) {
     const time = Number.isFinite(message.ts) ? message.ts : createdAt;
     if (message.role === 'user') {
       closeTurn(time);
-      turn += 1;
-      step = 1;
-      records.push({ type: 'turn/start', seq: seq++, time, data: { turn } });
-      records.push({ type: 'step/start', seq: seq++, time, data: { turn, step } });
+      openTurn(time);
       records.push({
         type: 'user/message',
         seq: seq++,
@@ -69,44 +148,42 @@ export function toDshRecords(ir) {
         },
         surfaceOp: 'append',
       });
-      open = true;
       continue;
     }
-    if (message.role === 'assistant') {
-      if (!open) {
-        turn += 1;
-        step = 1;
-        records.push({ type: 'turn/start', seq: seq++, time, data: { turn } });
-        records.push({ type: 'step/start', seq: seq++, time, data: { turn, step } });
-        open = true;
-      } else if (step > 1) {
-        records.push({ type: 'step/start', seq: seq++, time, data: { turn, step } });
-      }
-      const content = [];
-      if (message.thinking) content.push({ type: 'reasoning', text: message.thinking });
-      if (message.text) content.push({ type: 'text', text: message.text });
-      records.push({
-        type: 'assistant/message',
-        seq: seq++,
-        time,
-        data: {
-          turn,
-          step,
-          message: {
-            role: 'assistant',
-            content,
-            source: { kind: 'model', provider: PROVIDER, model: MODEL },
-            id: crypto.randomUUID(),
-          },
-          usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 },
-          stream: [],
-        },
-        surfaceOp: 'append',
-      });
-      // 同一轮里下一条助手消息算新 step
+    if (message.role !== 'assistant') continue;
+
+    if (!turnOpen) openTurn(time);
+    // 同一轮里每个 step 只承载一条助手回复：先闭合上一个 step，再开下一个
+    else if (stepHasAssistant) {
+      closeStep(time);
       step += 1;
-      continue;
+      records.push({ type: 'step/start', seq: seq++, time, data: { turn, step } });
+      stepOpen = true;
+      stepHasAssistant = false;
     }
+
+    const content = [];
+    if (message.thinking) content.push({ type: 'reasoning', text: message.thinking });
+    if (message.text) content.push({ type: 'text', text: message.text });
+    records.push({
+      type: 'assistant/message',
+      seq: seq++,
+      time,
+      data: {
+        turn,
+        step,
+        message: {
+          role: 'assistant',
+          content,
+          source: { kind: 'model', provider: PROVIDER, model: MODEL },
+          id: crypto.randomUUID(),
+        },
+        usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 },
+        stream: [],
+      },
+      surfaceOp: 'append',
+    });
+    stepHasAssistant = true;
   }
   closeTurn(records[records.length - 1]?.time ?? createdAt);
   return records;
@@ -127,6 +204,8 @@ export function writeDshSession(ir, options = {}) {
     return { id: `session-${String(ir.id).replace(/^session-/, '')}`, path: null, records: 0, skipped: '没有用户消息，跳过' };
   }
   const records = toDshRecords(ir);
+  const grammar = checkDshGrammar(records);
+  if (!grammar.ok) throw new Error(`生成的事件序列不符合 DSH 语法：${grammar.reason}`);
   const header = records[0];
   const dshHome = resolveDshHome(options.dshHome);
   const target = sessionLogPath(dshHome, header.cwd ?? null, header.id, 4);
