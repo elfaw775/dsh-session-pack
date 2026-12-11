@@ -8,13 +8,18 @@
  *   dsh-session-pack peek <zip>
  *   dsh-session-pack list [--out <目录>]
   dsh-session-pack repair [--dsh-home <DSH目录>] [--dry-run]   # 修复历史版本写坏的日志
+  dsh-session-pack import --source openclaw|pi|claude-code [--list] [--session <id前缀>]
+                          [--db <sqlite文件>] [--root <目录>] [--dsh-home <DSH目录>]
+                          [--cwd <工作区>] [--overwrite] [--dry-run] [--limit N]   # 把别家的会话转成 DSH 会话
  */
 import os from 'node:os';
 import path from 'node:path';
 import { pack, restore, listZips, listRestorable, fmtBytes, resolveDshHome, repairSessionLogs } from './engine.js';
+import { readSessions } from './sources/index.js';
+import { writeDshSession, toDshRecords } from './sources/to-dsh.js';
 
 function parse(argv) {
-  const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-cwd']);
+  const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-cwd', '--source', '--db', '--root', '--session', '--limit', '--cwd']);
   const flags = new Set();
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
@@ -39,6 +44,9 @@ const USAGE = `dsh-session-pack —— 把 DSH 会话打包成 ZIP，或从 ZIP 
   dsh-session-pack peek <zip>
   dsh-session-pack list [--out <目录>]
   dsh-session-pack repair [--dsh-home <DSH目录>] [--dry-run]   # 修复历史版本写坏的日志
+  dsh-session-pack import --source openclaw|pi|claude-code [--list] [--session <id前缀>]
+                          [--db <sqlite文件>] [--root <目录>] [--dsh-home <DSH目录>]
+                          [--cwd <工作区>] [--overwrite] [--dry-run] [--limit N]   # 把别家的会话转成 DSH 会话
 
 默认 DSH 目录：$DSH_HOME，未设置则 ~/.dsh
 默认输出目录：~/Downloads/dsh-session-pack
@@ -109,6 +117,65 @@ async function main() {
       for (const s of info.sessions.slice(0, 20)) process.stdout.write(`  • ${s.file} → ${s.id ?? '?'}\n`);
     }
     return 0;
+  }
+
+  if (cmd === 'import') {
+    const source = cli.get('--source');
+    if (!source) {
+      process.stderr.write('用法：dsh-session-pack import --source openclaw|pi|claude-code [--list] [--session <id前缀>]\n');
+      return 2;
+    }
+    const limit = cli.get('--limit') ? Number(cli.get('--limit')) : Infinity;
+    let sessions;
+    try {
+      sessions = readSessions(source, { db: cli.get('--db'), root: cli.get('--root') });
+    } catch (error) {
+      process.stderr.write(`读取失败：${error?.message ?? error}\n`);
+      return 1;
+    }
+    process.stdout.write(`来源 ${source}：发现 ${sessions.length} 个有消息的会话\n`);
+
+    if (cli.flags.has('--list')) {
+      for (const ir of sessions.slice(0, limit)) {
+        const where = ir.cwd ?? ir.dbPath ?? ir.file ?? '';
+        process.stdout.write(`  ${ir.id}  ${String(ir.messages.length).padStart(4)} 条消息  ${ir.title.slice(0, 30)}\n    ${where}\n`);
+      }
+      return 0;
+    }
+
+    const wanted = cli.get('--session') ?? cli.positional[0];
+    let chosen = sessions;
+    if (wanted) {
+      chosen = sessions.filter((ir) => ir.id === wanted || ir.id.startsWith(wanted));
+      if (!chosen.length) {
+        process.stderr.write(`没有匹配的会话：${wanted}\n`);
+        return 1;
+      }
+    }
+    chosen = chosen.slice(0, limit);
+
+    let ok = 0;
+    let skipped = 0;
+    const failures = [];
+    for (const ir of chosen) {
+      const cwdOverride = cli.get('--cwd');
+      try {
+        const target = cwdOverride ? { ...ir, cwd: cwdOverride } : ir;
+        const result = writeDshSession(target, { dshHome, overwrite: cli.flags.has('--overwrite'), dryRun: cli.flags.has('--dry-run') });
+        if (result.skipped) {
+          skipped++;
+          process.stdout.write(`  跳过 ${result.id}：${result.skipped}\n`);
+          continue;
+        }
+        ok++;
+        if (ok <= 10) process.stdout.write(`  ${cli.flags.has('--dry-run') ? '可转换' : '已写入'} ${result.id}  ${result.records} 条记录  → ${result.path}\n`);
+      } catch (error) {
+        failures.push({ id: ir.id, reason: error?.message ?? String(error) });
+      }
+    }
+    process.stdout.write(`\n合计：${cli.flags.has('--dry-run') ? '可转换' : '已写入'} ${ok} 个，跳过 ${skipped} 个，失败 ${failures.length} 个\n`);
+    for (const f of failures.slice(0, 10)) process.stdout.write(`  ✗ ${f.id} — ${f.reason}\n`);
+    return failures.length && !ok ? 1 : 0;
   }
 
   if (cmd === 'repair') {

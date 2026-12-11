@@ -293,3 +293,38 @@ corrupt Zstandard session log: first frame is not exactly one header line
 - 点击拖拽区等价于「选择 ZIP 文件」，键盘 Enter/Space 也可触发。
 
 > 注意：换成新插件文件后必须重启桌面端——客户端 bundle 在 Host 启动时快照，刷新页面不会换成新代码（「刷新界面」按钮只解决页面级缓存）。
+
+## 1.4.0 —— 从其它工具导入会话
+
+新增 `sources/` 适配器 + `import` 子命令，把别家 agent 工具的会话转成 **DSH 可读**的
+`session.v4.jsonl.zstd`。纯只读对方数据，不会修改它们的存储。
+
+```bash
+dsh-session-pack import --source openclaw --list            # 先看看有哪些会话
+dsh-session-pack import --source openclaw --session 3d85d8d2 \
+  --cwd ~/projects/jingle                                    # 转成 DSH 会话
+dsh-session-pack import --source pi --list
+dsh-session-pack import --source claude-code --session <id> --cwd <工作区>
+```
+
+支持的来源（本机实测）：
+
+| 来源 | 容器 | 读取方式 |
+| --- | --- | --- |
+| `openclaw` | SQLite `transcript_events` + `session_windows` | `node:sqlite`（只读打开），无该模块时退回 `sqlite3` CLI |
+| `pi` | `~/.pi/agent/sessions/<slug>/*.jsonl` | 明文 JSONL |
+| `claude-code` | `~/.claude/projects/<encoded>/*.jsonl` | 明文 JSONL（也适用于 OpenClaw 的 `cc-config/projects`） |
+
+转换规则与取舍：
+
+- 只搬运**用户/助手文本 + 思考过程**，丢弃两边的工具调用与内部事件（语义不同，硬映射只会在
+  DSH 里渲染成垃圾）；原文仍在打包产物里可查。
+- 生成的事件只用 DSH 白名单内的类型（`session`/`permission/preset`/`sandbox/mode`/
+  `approval/policy`/`turn/start`/`step/start`/`user/message`/`assistant/message`/
+  `step/end`/`turn/end`），字段结构照抄真实 DSH 日志。
+- 会话 id 统一成 `session-<原 id>`；`--cwd` 可指定归到哪个工作区（跨机器/跨工具时通常必须给）。
+- **没有用户消息的会话默认跳过**（cron/系统推送类，构不成正常对话）。
+- 输出仍是多帧 zstd，第一帧只放 header（DSH 的硬性要求）。
+
+验证：本机从 OpenClaw 74 MB 库里转出 8 个会话，8/8 通过第一帧校验与 seq 连续性；
+其中最大一个 888 条记录（58 用户 / 326 助手）。
