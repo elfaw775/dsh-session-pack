@@ -14,6 +14,26 @@ import { zstdStore } from './zstd-store.js';
 
 export const ENGINE_VERSION = '1.0.0';
 
+/**
+ * 本机的默认工作区：优先 DSH 自己在 workspace.json 里登记的默认工作区，
+ * 取不到就落到 `~/Documents/deepseek-harness/default-workspace`（与 DSH 首次启动时一致）。
+ * 跨机器导入时用它承接"原工作区在本机不存在"的会话。
+ * @param {string} [dshHome]
+ * @returns {string} 绝对路径
+ */
+export function defaultWorkspacePath(dshHome) {
+  const home = resolveDshHome(dshHome);
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(home, 'storages', 'workspace.json'), 'utf8'));
+    const id = data?.global?.defaultWorkspaceId;
+    const record = id ? data?.tables?.workspaces?.[id] : null;
+    if (record?.path && path.isAbsolute(record.path)) return record.path;
+  } catch {
+    /* 没有注册表就回退到约定路径 */
+  }
+  return path.join(os.homedir(), 'Documents', 'deepseek-harness', 'default-workspace');
+}
+
 export function resolveDshHome(explicit) {
   if (explicit) return path.resolve(explicit);
   if (process.env.DSH_HOME) return path.resolve(process.env.DSH_HOME);
@@ -502,6 +522,7 @@ export function sessionLogPath(dshHome, cwd, id, version) {
  * @param {boolean} [options.overwrite=false]
  * @param {boolean} [options.createWorkspaceDirs=true] - 创建失败只记警告，不中断导入
  * @param {string} [options.targetCwd] - 把会话改挂到本机这个工作区（跨机器导入用）
+ * @param {string} [options.fallbackCwd] - 原工作区在本机不存在时的兜底工作区（不传则不改挂）
  * @param {boolean} [options.dryRun=false]
  */
 export async function restore(options) {
@@ -514,6 +535,7 @@ export async function restore(options) {
   const createDirs = options.createWorkspaceDirs !== false;
   const dryRun = options.dryRun === true;
   const targetCwd = typeof options.targetCwd === 'string' && options.targetCwd.trim() ? path.resolve(options.targetCwd.trim()) : null;
+  const fallbackCwd = typeof options.fallbackCwd === 'string' && options.fallbackCwd.trim() ? path.resolve(options.fallbackCwd.trim()) : null;
   const staging = isDirectory ? zipPath : fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-restore-'));
   const result = {
     zipPath,
@@ -583,12 +605,18 @@ export async function restore(options) {
       let cwd = originalCwd;
       let payloadText = text;
 
-      // 跨机器导入：只改首行的 cwd（id/版本/事件都不变），把会话挂到本机工作区
-      if (targetCwd && originalCwd !== targetCwd) {
-        const rewritten = JSON.stringify({ ...header, cwd: targetCwd });
+      // 改挂目标：显式 targetCwd 优先；否则原工作区在本机不存在时用兜底工作区
+      // （Windows/macOS 互导时，会话头里的路径几乎一定不存在，不改挂就成"找不到工作区"）
+      let remapTo = targetCwd;
+      if (!remapTo && fallbackCwd && originalCwd && !fs.existsSync(originalCwd)) remapTo = fallbackCwd;
+      if (remapTo && originalCwd !== remapTo) {
+        const rewritten = JSON.stringify({ ...header, cwd: remapTo });
         payloadText = nl < 0 ? rewritten : rewritten + text.slice(nl);
-        cwd = targetCwd;
+        cwd = remapTo;
         result.remapped++;
+        if (!targetCwd) {
+          result.warnings.push(`原工作区在本机不存在，已挂到默认工作区：${originalCwd} → ${remapTo}`);
+        }
       }
 
       const version = typeof header.version === 'number' ? header.version : 4;

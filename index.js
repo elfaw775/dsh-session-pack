@@ -20,7 +20,7 @@ import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
-import { pack, restore, listZips, listRestorable, discoverSessions, readLog, projectKey, fmtBytes, repairSessionLogs } from './engine.js';
+import { pack, restore, listZips, listRestorable, discoverSessions, readLog, projectKey, fmtBytes, repairSessionLogs, defaultWorkspacePath } from './engine.js';
 
 /** Cordis 插件名。 */
 export const name = 'session-pack';
@@ -57,6 +57,8 @@ export const Config = z.object({
   includeMedia: z.boolean().default(true),
   revealInFinder: z.boolean().default(true),
   createWorkspaceDirs: z.boolean().default(true),
+  /** 跨机器导入时，原工作区不存在则自动挂到这个工作区（空 = 自动取 DSH 默认工作区）。 */
+  defaultWorkspace: z.string().default(''),
   compressionLevel: z.number().default(6),
 });
 
@@ -220,7 +222,23 @@ function resolveConnection(ctx) {
 export function apply(ctx, config = {}) {
   const cfg = { ...Config({}), ...config };
   const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+  /** 原工作区在本机不存在时的兜底工作区：配置优先，否则由 DSH 的默认工作区推导。 */
+  const fallbackCwd = () => (cfg.defaultWorkspace && cfg.defaultWorkspace.trim() ? cfg.defaultWorkspace.trim() : defaultWorkspacePath(dshHome));
   const active = new Set();
+
+  /** 还原完成后，尽力把会话挂进对应工作区（官方 API；失败不影响还原结果）。 */
+  const attachRestored = async (report) => {
+    const notes = [];
+    for (const item of report.restored ?? []) {
+      try {
+        const attached = await attachSessionToWorkspace(ctx, item.id, dshHome);
+        if (!attached.ok && attached.error) notes.push(`${item.id}: ${attached.error}`);
+      } catch (error) {
+        notes.push(`${item.id}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return notes;
+  };
 
   const track = (promise) => {
     active.add(promise);
@@ -247,7 +265,12 @@ export function apply(ctx, config = {}) {
   }
 
   async function runRestore({ zipPath, overwrite, dryRun }) {
-    return restore({ zipPath, dshHome, overwrite, dryRun, createWorkspaceDirs: cfg.createWorkspaceDirs });
+    const report = await restore({ zipPath, dshHome, overwrite, dryRun, createWorkspaceDirs: cfg.createWorkspaceDirs, fallbackCwd: fallbackCwd() });
+    if (!dryRun && report.restored?.length) {
+      const notes = await attachRestored(report);
+      if (notes.length) report.warnings.push(...notes.map((n) => `挂载工作区失败：${n}`));
+    }
+    return report;
   }
 
   // ---------------------------------------------------------------- /pack
@@ -428,7 +451,7 @@ export function apply(ctx, config = {}) {
       path: UNPACK_ROUTE,
       methods: ['POST'],
       requestBody: 'buffered',
-      fetch: async (request) => unpackHttpResponse(request, { cfg, dshHome }),
+      fetch: async (request) => unpackHttpResponse(request, { cfg, dshHome, fallbackCwd: fallbackCwd(), attachRestored }),
     });
     connection.fetch.register({
       path: INFO_ROUTE,
@@ -443,6 +466,7 @@ export function apply(ctx, config = {}) {
             outDir: cfg.outDir,
             dshHome,
             defaultTargetCwd: defaultTargetCwd(dshHome),
+            fallbackCwd: fallbackCwd(),
           }),
           { status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } },
         ),
@@ -578,7 +602,7 @@ async function packAllResponse(request, { cfg, dshHome }) {
  * @param deps - 插件配置与 DSH 数据目录
  * @returns 描述还原结果的 JSON Response
  */
-async function unpackHttpResponse(request, { cfg, dshHome }) {
+async function unpackHttpResponse(request, { cfg, dshHome, fallbackCwd, attachRestored }) {
   const json = (body, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
   const summarize = (r) => ({
@@ -603,8 +627,10 @@ async function unpackHttpResponse(request, { cfg, dshHome }) {
         overwrite: body.overwrite === true,
         dryRun: body.dryRun === true,
         targetCwd: typeof body.targetCwd === 'string' && body.targetCwd.trim() ? body.targetCwd.trim() : undefined,
+        fallbackCwd,
         createWorkspaceDirs: cfg.createWorkspaceDirs,
       });
+      if (!r.dryRun && r.restored?.length) r.warnings.push(...(await attachRestored(r)).map((n) => `挂载工作区失败：${n}`));
       return json(summarize(r));
     }
     // 二进制上传：先落盘再还原，避免把整包留在内存里
@@ -622,8 +648,10 @@ async function unpackHttpResponse(request, { cfg, dshHome }) {
         dshHome,
         overwrite,
         targetCwd: uploadTargetCwd,
+        fallbackCwd,
         createWorkspaceDirs: cfg.createWorkspaceDirs,
       });
+      if (!r.dryRun && r.restored?.length) r.warnings.push(...(await attachRestored(r)).map((n) => `挂载工作区失败：${n}`));
       return json(summarize(r));
     } finally {
       fs.rmSync(work, { recursive: true, force: true });

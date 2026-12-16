@@ -368,3 +368,20 @@ turn/start → step/start → user/message → assistant/message → step/end
 | OpenClaw（888 条消息） | 1,616 | 230 / 230 | 第一帧 ✅ 语法 ✅ |
 | OpenClaw（小会话） | 125 | 17 / 17 | ✅ |
 | Claude Code（含 tool_use） | 256 | 27 / 27 | ✅ |
+
+## 1.6.0 —— 跨机器（Mac ↔ Windows）导入后可以直接发消息
+
+**现象**：把会话包带到 Windows，能看历史，但发消息时报"找不到工作区"。
+**原因**：会话头里的 `cwd` 是原机器的路径（如 `/Users/x/projects/foo`），Windows 上不存在
+该目录，DSH 无法把它当作工作区续写。
+
+修复（还原路径 + 插件，不必手工改包）：
+
+- `restore` 新增 `fallbackCwd`：会话原工作区在本机不存在时，**自动改挂**到该工作区
+  （只改会话头首行的 `cwd`，事件与记录数不变，日志仍按 DSH 要求重新分帧）
+- 插件配置新增 `defaultWorkspace`（空 = 自动取 DSH 的默认工作区；
+  解析顺序：`storages/workspace.json` 的 `defaultWorkspaceId` → `~/Documents/deepseek-harness/default-workspace`）
+- 还原成功后**自动**调用 `workspaceRegistry.attachSession()`，把会话挂进工作区，
+  导入即出现在侧边栏、无需重启
+- 显式 `targetCwd`（设置页「导入到本机工作区」勾选）仍然优先级最高
+- 没传 `fallbackCwd` 时保持原行为（不改挂，只告警），三种路径都有测试覆盖

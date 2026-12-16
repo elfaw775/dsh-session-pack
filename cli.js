@@ -14,12 +14,12 @@
  */
 import os from 'node:os';
 import path from 'node:path';
-import { pack, restore, listZips, listRestorable, fmtBytes, resolveDshHome, repairSessionLogs } from './engine.js';
+import { pack, restore, listZips, listRestorable, fmtBytes, resolveDshHome, repairSessionLogs, defaultWorkspacePath } from './engine.js';
 import { readSessions } from './sources/index.js';
 import { writeDshSession, toDshRecords } from './sources/to-dsh.js';
 
 function parse(argv) {
-  const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-cwd', '--source', '--db', '--root', '--session', '--limit', '--cwd']);
+  const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-cwd', '--fallback-cwd', '--source', '--db', '--root', '--session', '--limit', '--cwd']);
   const flags = new Set();
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
@@ -91,6 +91,7 @@ async function main() {
       overwrite: cli.flags.has('--overwrite'),
       dryRun: cli.flags.has('--dry-run'),
       targetCwd: cli.get('--target-cwd'),
+      fallbackCwd: cli.get('--fallback-cwd') ?? defaultWorkspacePath(dshHome),
     });
     process.stdout.write(`${r.dryRun ? '演练' : '还原'}完成：${r.restored.length} 个会话，跳过 ${r.skipped.length}，失败 ${r.failed.length}\n`);
     for (const s of r.restored.slice(0, 10)) process.stdout.write(`  • ${s.id}${s.cwd ? ` → ${s.cwd}` : ''}${s.replaced ? '（覆盖）' : ''}\n`);
