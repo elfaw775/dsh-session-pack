@@ -521,3 +521,20 @@ Codex 线程（rollout + `state_5.sqlite` threads 行 + `codex migrate-rollouts 
 在 Codex 里直接说「把这个 ZIP 导入 Codex：/Users/…/dsh-pack-all-….zip」即可。
 
 ZIP 里没有真人用户消息的会话会被跳过（导入后不会有可显示的轮次），原因写在 `skipped[]` 里。
+
+## 1.10.0 —— 导入时自动创建默认工作区
+
+之前导入只会把会话挂到**已存在**的工作区，目标目录不存在时挂不上（要手工先建工作区）。现在：
+
+- DSH 插件：`/pack attach <id>`、`attach_session`、还原/导入后自动挂载时，目标 cwd 没有对应工作区
+  就 `mkdir` + 调 DSH 官方 `workspaceRegistry.create(path, title)` 新建（返回 `createdWorkspace: true`）
+- 配置里的 `defaultWorkspace`（cordis.patch.yml 的 `session-pack` config）就是跨机器导入的默认落点；
+  设置页勾选「导入到本机工作区」填的目录同样会按需自动新建
+- Codex 插件新增 `set_default_workspace`：存到 `~/.codex/dsh-session-pack.json`（或环境变量
+  `DSH_DEFAULT_WORKSPACE`），之后：
+  - `import_dsh_zip_to_codex` 和 `import_codex_session_to_dsh` 不传 `cwd` 时都落到这个默认工作区
+  - DSH 那边的工作区记录与目录会自动创建
+- 显式 `cwd` 参数仍然优先
+
+实测：`set_default_workspace('/tmp/mcp-default-ws')` 自动生成 DSH 工作区；随后从 Codex 导入的 DSH 会话、
+ZIP 导入的 Codex 线程 cwd 都落在该目录。

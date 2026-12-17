@@ -165,11 +165,24 @@ async function attachSessionToWorkspace(ctx, sessionId, dshHome) {
   } catch {
     cwd = null;
   }
-  const target = cwd ? workspaces.find((w) => w.path === cwd) : undefined;
+  let target = cwd ? workspaces.find((w) => w.path === cwd) : undefined;
+  let createdWorkspace = false;
+  if (!target && cwd) {
+    // 目标工作区不存在：建目录并用官方 API 新建一个工作区（导入批量会话时不用先手工建工作区）
+    try {
+      fs.mkdirSync(cwd, { recursive: true });
+      if (typeof registry.create === 'function') {
+        target = await registry.create(cwd, path.basename(cwd));
+        createdWorkspace = true;
+      }
+    } catch (error) {
+      return { ok: false, error: `创建工作区失败（${cwd}）：${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
   if (!target) return { ok: false, error: `找不到与会话 cwd 匹配的工作区（cwd=${cwd ?? '未知'}）` };
   try {
     await target.attachSession(sessionId);
-    return { ok: true, workspace: target.path, already: false };
+    return { ok: true, workspace: target.path, already: false, createdWorkspace };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }

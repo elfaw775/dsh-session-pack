@@ -554,7 +554,7 @@ window.__ModuleLoader__.load({
           h(
             'p',
             { className: 'dsp-tab-hint' },
-            '跨机器导入（如 Mac → Windows）建议勾选：包内是原机器路径，本机不存在时会话会「能看但不能发消息」。不勾选时，原工作区不存在会自动挂到本机默认工作区（Host 配置 defaultWorkspace 可改）；勾选则强制改挂到上面这个目录。',
+            '跨机器导入（如 Mac → Windows）建议勾选：包内是原机器路径，本机不存在时会话会「能看但不能发消息」。不勾选时，原工作区不存在会自动挂到本机默认工作区（Host 配置 defaultWorkspace 可改）；目标目录如果还不是工作区，会自动新建并挂好。',
           ),
           h('h3', { className: 'dsp-tab-title' }, '修复会话日志'),
           h(

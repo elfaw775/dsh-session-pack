@@ -9,6 +9,7 @@
  * 工具：list_dsh_sessions / pack_dsh_sessions / list_codex_sessions /
  *       export_dsh_session_to_codex / import_codex_session_to_dsh
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,9 +32,28 @@ import { writeCodexSession, writeCodexRolloutFromRecords } from './lib/sources/t
 import { decompressFrames } from './lib/engine.js';
 import { ZipReader } from './lib/zip.js';
 
-const VERSION = '1.9.1';
+const VERSION = '1.10.0';
 const DSH_HOME = () => resolveDshHome(process.env.DSH_HOME);
 const CODEX_HOME = () => path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+
+const PLUGIN_CONFIG_FILE = () => path.join(CODEX_HOME(), 'dsh-session-pack.json');
+function readPluginConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(PLUGIN_CONFIG_FILE(), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+function writePluginConfig(patch) {
+  const next = { ...readPluginConfig(), ...patch };
+  fs.writeFileSync(PLUGIN_CONFIG_FILE(), JSON.stringify(next, null, 2) + '\n');
+  return next;
+}
+/** 用户配置的默认工作区：环境变量 > 插件配置文件 > null。 */
+function configuredWorkspace() {
+  const value = process.env.DSH_DEFAULT_WORKSPACE ?? readPluginConfig().defaultWorkspace;
+  return typeof value === 'string' && value.trim() ? path.resolve(value.trim()) : null;
+}
 
 // ---------------------------------------------------------------- 工具函数
 
@@ -316,7 +336,54 @@ async function threadSummary(codexHome, id) {
 }
 
 /** 找到工作区并尽量把会话挂进去（直接改 workspace.json，带备份）。 */
+/**
+ * 确保 DSH 里存在指向 cwd 的工作区（没有就新建记录、建目录），返回工作区 id。
+ * 不挂任何会话。
+ */
+function ensureWorkspaceRecord(cwd) {
+  try {
+    fs.mkdirSync(cwd, { recursive: true });
+  } catch (error) {
+    return { ok: false, reason: `创建目录失败：${error.message}` };
+  }
+  const wsFile = path.join(DSH_HOME(), 'storages', 'workspace.json');
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(wsFile, 'utf8'));
+  } catch {
+    return { ok: false, reason: '读不到 workspace.json' };
+  }
+  data.global ??= {};
+  data.global.workspaceIds ??= [];
+  data.tables ??= {};
+  data.tables.workspaces ??= {};
+  const workspaces = data.tables.workspaces;
+  let id = Object.keys(workspaces).find((k) => workspaces[k]?.path === cwd);
+  let created = false;
+  if (!id) {
+    id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    workspaces[id] = { path: cwd, title: path.basename(cwd) || cwd, sessionIds: [], createdAt: now, updatedAt: now };
+    if (!data.global.workspaceIds.includes(id)) data.global.workspaceIds.push(id);
+    created = true;
+    try {
+      fs.copyFileSync(wsFile, `${wsFile}.bak-codex-${Date.now()}`);
+      const tmp = `${wsFile}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+      fs.renameSync(tmp, wsFile);
+    } catch (error) {
+      return { ok: false, reason: `写入 workspace.json 失败：${error.message}` };
+    }
+  }
+  return { ok: true, id, workspace: cwd, created };
+}
+
 function attachToWorkspace(sessionId, cwd) {
+  try {
+    fs.mkdirSync(cwd, { recursive: true });
+  } catch {
+    /* 目录建不出来时下面的写入大概率也会失败，交给错误处理 */
+  }
   const wsFile = path.join(DSH_HOME(), 'storages', 'workspace.json');
   let data;
   try {
@@ -324,17 +391,31 @@ function attachToWorkspace(sessionId, cwd) {
   } catch {
     return { attached: false, reason: '读不到 workspace.json' };
   }
-  const workspaces = data?.tables?.workspaces ?? {};
-  const target = Object.values(workspaces).find((w) => w.path === cwd);
-  if (!target) return { attached: false, reason: `没有路径为 ${cwd} 的已注册工作区` };
+  data.global ??= {};
+  data.global.workspaceIds ??= [];
+  data.tables ??= {};
+  data.tables.workspaces ??= {};
+  const workspaces = data.tables.workspaces;
+  let id = Object.keys(workspaces).find((k) => workspaces[k]?.path === cwd);
+  let createdWorkspace = false;
+  if (!id) {
+    // 目标工作区不存在：建一个（与 DSH 自己新建工作区的记录结构一致）
+    id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    workspaces[id] = { path: cwd, title: path.basename(cwd) || cwd, sessionIds: [], createdAt: now, updatedAt: now };
+    if (!data.global.workspaceIds.includes(id)) data.global.workspaceIds.push(id);
+    createdWorkspace = true;
+  }
+  const target = workspaces[id];
   target.sessionIds = Array.isArray(target.sessionIds) ? target.sessionIds : [];
   if (!target.sessionIds.includes(sessionId)) target.sessionIds.unshift(sessionId);
+  target.updatedAt = new Date().toISOString();
   try {
     fs.copyFileSync(wsFile, `${wsFile}.bak-codex-${Date.now()}`);
     const tmp = `${wsFile}.tmp-${process.pid}`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
     fs.renameSync(tmp, wsFile);
-    return { attached: true, workspace: target.path };
+    return { attached: true, workspace: target.path, createdWorkspace };
   } catch (error) {
     return { attached: false, reason: `写入 workspace.json 失败：${error.message}` };
   }
@@ -364,6 +445,17 @@ const TOOLS = [
         includeJsonl: { type: 'boolean', description: 'Include decompressed JSONL (default false)' },
         includeMedia: { type: 'boolean', description: 'Include attachments (default true)' },
         outDir: { type: 'string', description: 'Output directory (default ~/Downloads/dsh-session-pack)' },
+      },
+    },
+  },
+  {
+    name: 'set_default_workspace',
+    description: 'Set (or clear) the default workspace folder used by the import tools. Codex threads / DSH sessions imported without an explicit cwd land in this folder; the folder and the DSH workspace are created if missing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Folder to use as the default import workspace' },
+        clear: { type: 'boolean', description: 'Clear the configured default workspace' },
       },
     },
   },
@@ -449,6 +541,19 @@ async function callTool(name, args = {}) {
     return jsonText({ ok: true, zipPath: r.zipPath, bytes: r.bytes, sessions: r.sessions, records: r.records });
   }
 
+  if (name === 'set_default_workspace') {
+    if (args.clear === true) {
+      writePluginConfig({ defaultWorkspace: null });
+      return jsonText({ ok: true, defaultWorkspace: null });
+    }
+    if (typeof args.path !== 'string' || !args.path.trim()) return fail('需要 path（默认工作区的文件夹路径）');
+    const dir = path.resolve(args.path.trim());
+    fs.mkdirSync(dir, { recursive: true });
+    writePluginConfig({ defaultWorkspace: dir });
+    const ensured = ensureWorkspaceRecord(dir);
+    return jsonText({ ok: true, defaultWorkspace: dir, dshWorkspace: ensured.workspace ?? dir, dshWorkspaceCreated: ensured.created === true, dshWorkspaceError: ensured.ok ? undefined : ensured.reason });
+  }
+
   if (name === 'list_codex_sessions') {
     const limit = Math.min(Number(args.limit ?? 15) || 15, 100);
     const sessions = readSessions('codex', { root: path.join(CODEX_HOME(), 'sessions') })
@@ -496,6 +601,8 @@ async function callTool(name, args = {}) {
     const codexHome = CODEX_HOME();
     const sessions = readZipSessions(zipPath);
     if (!sessions.length) return fail('ZIP 里没有找到 DSH 会话日志（session.v4.jsonl.zstd / .jsonl）');
+    const forcedCwd = typeof args.cwd === 'string' && args.cwd.trim() ? path.resolve(args.cwd.trim()) : configuredWorkspace();
+    if (forcedCwd) fs.mkdirSync(forcedCwd, { recursive: true });
     const imported = [];
     const skipped = [];
     const failed = [];
@@ -511,11 +618,9 @@ async function callTool(name, args = {}) {
           skipped.push({ codexSessionId: uuid, reason: 'Codex 已有同名线程（传 replace: true 可覆盖）' });
           continue;
         }
-        let cwd = head.cwd ?? os.homedir();
-        if (!fs.existsSync(cwd)) {
-          cwd = typeof args.cwd === 'string' && args.cwd.trim() ? path.resolve(args.cwd.trim()) : os.homedir();
-          head.cwd = cwd;
-        }
+        let cwd = forcedCwd ?? head.cwd ?? os.homedir();
+        if (!fs.existsSync(cwd)) cwd = os.homedir();
+        head.cwd = cwd;
         const out = writeCodexRolloutFromRecords(item.records, { codexHome });
         const title = sessionTitle(item.records);
         const first = item.records.find((r) => r.type === 'user/message' && (r.data?.source?.kind ?? 'user') === 'user');
@@ -560,7 +665,7 @@ async function callTool(name, args = {}) {
     if (!ir) return fail(`找不到 Codex 会话：${args.sessionId ?? '(没有任何 rollout)'}`);
     // 目标工作区：显式 cwd → Codex 原 cwd（已注册时）→ DSH 默认工作区
     const dshHome = DSH_HOME();
-    let targetCwd = typeof args.cwd === 'string' && args.cwd.trim() ? path.resolve(args.cwd.trim()) : null;
+    let targetCwd = typeof args.cwd === 'string' && args.cwd.trim() ? path.resolve(args.cwd.trim()) : configuredWorkspace();
     if (!targetCwd) {
       let registered = [];
       try {
