@@ -508,3 +508,14 @@ codex plugin add dsh-session-pack@dsh-session-pack
 
 在 Codex 对话里直接说「把这条 DSH 会话导出到 Codex」「把 Codex 的某某会话导进 DSH」「打包所有 DSH 会话」
 即可（由 skill 引导调用）。没有设置页/按钮——Codex 不提供这种 UI 扩展点。
+
+## 1.9.0 —— Codex 端支持 ZIP 导入
+
+新增 MCP 工具 `import_dsh_zip_to_codex`：把 `dsh-session-pack` 打出来的 ZIP（或本插件
+`restore` 接受的包）直接导入 Codex——每个 `session.v4.jsonl.zstd` / `.jsonl` 转成一个
+Codex 线程（rollout + `state_5.sqlite` threads 行 + `codex migrate-rollouts --apply`）。
+
+- 参数：`zipPath`（必填）、`replace`（默认 false：同 id 线程已存在则跳过）、`cwd`（原工作区在本机不存在时的落点，默认家目录）
+- 返回：`imported[]`（codexSessionId、title、rolloutPath）、`skipped[]`、`failed[]`、`migrated`、`summaries`（每线程的 item/turn 统计）
+
+在 Codex 里直接说「把这个 ZIP 导入 Codex：/Users/…/dsh-pack-all-….zip」即可。

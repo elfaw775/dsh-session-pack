@@ -10,12 +10,14 @@ description: "Move conversations between DeepSeek Harness (DSH) and Codex, or ar
 - `list_dsh_sessions` — 列出本机 DSH 会话（id、标题、工作区、消息数）
 - `list_codex_sessions` — 列出本机 Codex 会话
 - `export_dsh_session_to_codex` — 把一个 DSH 会话导出成 Codex 线程（写 rollout → 补 `state_5.sqlite` 的 threads 行 → 跑 `codex migrate-rollouts --apply`）
+- `import_dsh_zip_to_codex` — 直接从 ZIP 压缩包导入：包里每个 DSH 会话（`session.v4.jsonl.zstd` / `.jsonl`）转成一个 Codex 线程；需要传入 ZIP 的本地路径
 - `import_codex_session_to_dsh` — 把一个 Codex 会话导入 DSH（写 DSH 日志，并尽量挂到工作区）
 - `pack_dsh_sessions` — 打包一个或全部 DSH 会话为 ZIP
 
 ## 使用要点
 
 1. 用户给的是标题/描述时，先调 `list_dsh_sessions` / `list_codex_sessions` 找到 id，再调导出/导入。
+1b. 用户说「把这个 ZIP 导入 Codex」时，调 `import_dsh_zip_to_codex`，参数是 ZIP 文件路径（`~/Downloads/...zip` 也可以）；同 id 线程已存在默认跳过，传 `replace: true` 覆盖。
 2. 导出后如果工具返回 `busy`（“线程被 Codex 占用”），说明该线程正在 Codex 界面里打开着，请用户退出 Codex 桌面端后重试。
 3. 新导出的 Codex 线程如果没立刻出现在侧边栏，让 Codex 重启/刷新一次；线程 id 就是工具返回的 `codexSessionId`。
 4. 导入 DSH 后若给出 `attach.attached=false`，与会话所在工作区有关：可以请用户在 DSH 设置页用「导入会话」或重启 DSH 再查看。

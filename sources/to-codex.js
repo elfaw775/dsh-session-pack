@@ -206,8 +206,7 @@ export function dshRecordsToCodexRecords(records) {
  * @param {boolean} [options.dryRun]
  * @returns {{id:string, path:string, lines:number}}
  */
-export function writeCodexSession(dshLogFile, options = {}) {
-  const records = readLog(dshLogFile).records;
+export function writeCodexRolloutFromRecords(records, options = {}) {
   const lines = dshRecordsToCodexRecords(records);
   const head = records[0] ?? {};
   const uuid = String(head.id ?? '').replace(/^session-/, '');
@@ -225,4 +224,13 @@ export function writeCodexSession(dshLogFile, options = {}) {
     fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
   }
   return { id: uuid, path: file, lines: lines.length };
+}
+
+/**
+ * 把一个 DSH 会话日志文件写成 Codex rollout（内部复用 writeCodexRolloutFromRecords）。
+ * @param {string} dshLogFile
+ * @param {object} [options]
+ */
+export function writeCodexSession(dshLogFile, options = {}) {
+  return writeCodexRolloutFromRecords(readLog(dshLogFile).records, options);
 }

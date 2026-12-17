@@ -27,9 +27,11 @@ import {
 } from './lib/engine.js';
 import { readSessions } from './lib/sources/index.js';
 import { writeDshSession } from './lib/sources/to-dsh.js';
-import { writeCodexSession } from './lib/sources/to-codex.js';
+import { writeCodexSession, writeCodexRolloutFromRecords } from './lib/sources/to-codex.js';
+import { decompressFrames } from './lib/engine.js';
+import { ZipReader } from './lib/zip.js';
 
-const VERSION = '1.8.0';
+const VERSION = '1.9.0';
 const DSH_HOME = () => resolveDshHome(process.env.DSH_HOME);
 const CODEX_HOME = () => path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
 
@@ -243,6 +245,49 @@ async function ensureThreadRow(codexHome, { id, rolloutPath, cwd, title, firstUs
   });
 }
 
+/** 该 id 是否已经在 Codex 的 threads 表里。 */
+async function threadExists(codexHome, id) {
+  const stateFile = path.join(codexHome, 'state_5.sqlite');
+  if (!fs.existsSync(stateFile)) return false;
+  return withSqlite(stateFile, (db) => !!db.get('select id from threads where id = ?', [id])).catch(() => false);
+}
+
+/** 读 ZIP 里的 DSH 会话日志（pack 的产物或 restore 用的包都能读）。 */
+function readZipSessions(zipPath) {
+  const reader = new ZipReader(zipPath);
+  const out = [];
+  for (const entry of reader.entries) {
+    if (!/(\.jsonl\.zstd|\.jsonl)$/.test(entry.name)) continue;
+    if (entry.name.startsWith('media/') || entry.name.includes('/media/')) continue;
+    let buf;
+    try {
+      buf = reader.read(entry.name);
+    } catch {
+      continue;
+    }
+    let decoded;
+    try {
+      decoded = entry.name.endsWith('.zstd') ? decompressFrames(buf).text : buf.toString('utf8');
+    } catch {
+      continue;
+    }
+    let records;
+    try {
+      records = decoded.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+    } catch {
+      continue;
+    }
+    if (!records.length || records[0]?.type !== 'session' || typeof records[0]?.id !== 'string') continue;
+    out.push({ entry: entry.name, records });
+  }
+  try {
+    reader.close?.();
+  } catch {
+    /* ignore */
+  }
+  return out;
+}
+
 function runCodexMigrate(codexHome) {
   const bin = findCodexBin();
   if (!bin) return { ok: false, error: '找不到 Codex CLI（可设 CODEX_BIN 指向 codex 可执行文件）' };
@@ -340,6 +385,19 @@ const TOOLS = [
     },
   },
   {
+    name: 'import_dsh_zip_to_codex',
+    description: 'Import DSH session(s) directly from a ZIP archive (a pack produced by dsh-session-pack, containing session.v4.jsonl.zstd or .jsonl) into Codex as new threads: writes each rollout, registers its thread metadata, and runs `codex migrate-rollouts --apply`.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        zipPath: { type: 'string', description: 'Path to the ZIP archive (absolute, or relative to the working directory)' },
+        replace: { type: 'boolean', description: 'Replace existing Codex threads with the same id (default false: skip them)' },
+        cwd: { type: 'string', description: 'Workspace path stored on imported threads when the original cwd is missing on this machine (default: home directory)' },
+      },
+      required: ['zipPath'],
+    },
+  },
+  {
     name: 'import_codex_session_to_dsh',
     description: 'Import one Codex session into DSH: reads the rollout, converts events (messages, reasoning, tool calls, tool results) into a DSH session log, and attaches it to a DSH workspace when possible.',
     inputSchema: {
@@ -429,6 +487,61 @@ async function callTool(name, args = {}) {
     }
     const summary = await threadSummary(codexHome, uuid);
     return jsonText({ ok: true, codexSessionId: uuid, title, rolloutPath: result.path, lines: result.lines, migrated: true, summary });
+  }
+
+  if (name === 'import_dsh_zip_to_codex') {
+    if (!args.zipPath) return fail('需要 zipPath（DSH 会话打包生成的 ZIP 路径）');
+    const zipPath = path.resolve(String(args.zipPath));
+    if (!fs.existsSync(zipPath)) return fail(`找不到 ZIP：${zipPath}`);
+    const codexHome = CODEX_HOME();
+    const sessions = readZipSessions(zipPath);
+    if (!sessions.length) return fail('ZIP 里没有找到 DSH 会话日志（session.v4.jsonl.zstd / .jsonl）');
+    const imported = [];
+    const skipped = [];
+    const failed = [];
+    for (const item of sessions) {
+      const head = item.records[0];
+      const uuid = String(head.id).replace(/^session-/, '');
+      try {
+        if ((await threadExists(codexHome, uuid)) && args.replace !== true) {
+          skipped.push({ codexSessionId: uuid, reason: 'Codex 已有同名线程（传 replace: true 可覆盖）' });
+          continue;
+        }
+        let cwd = head.cwd ?? os.homedir();
+        if (!fs.existsSync(cwd)) {
+          cwd = typeof args.cwd === 'string' && args.cwd.trim() ? path.resolve(args.cwd.trim()) : os.homedir();
+          head.cwd = cwd;
+        }
+        const out = writeCodexRolloutFromRecords(item.records, { codexHome });
+        const title = sessionTitle(item.records);
+        const first = item.records.find((r) => r.type === 'user/message' && (r.data?.source?.kind ?? 'user') === 'user');
+        const firstText = (first?.data?.content ?? []).filter((b) => b?.type === 'text').map((b) => b.text).join(' ').trim().slice(0, 120) || title;
+        const ensured = await ensureThreadRow(codexHome, {
+          id: uuid,
+          rolloutPath: out.path,
+          cwd,
+          title,
+          firstUserMessage: firstText,
+          createdAtMs: Number.isFinite(head.createdAt) ? head.createdAt : Date.now(),
+        });
+        if (!ensured.ok) {
+          failed.push({ codexSessionId: uuid, reason: ensured.reason });
+          continue;
+        }
+        imported.push({ codexSessionId: uuid, title, rolloutPath: out.path, lines: out.lines });
+      } catch (error) {
+        failed.push({ codexSessionId: uuid, reason: error?.message ?? String(error) });
+      }
+    }
+    let migrated = null;
+    let summaries = {};
+    if (imported.length) {
+      migrated = runCodexMigrate(codexHome);
+      if (migrated.ok) {
+        summaries = Object.fromEntries(await Promise.all(imported.map(async (x) => [x.codexSessionId, await threadSummary(codexHome, x.codexSessionId)])));
+      }
+    }
+    return jsonText({ ok: imported.length > 0 && !!migrated?.ok, zipPath, found: sessions.length, imported, skipped, failed, migrated, summaries });
   }
 
   if (name === 'import_codex_session_to_dsh') {
