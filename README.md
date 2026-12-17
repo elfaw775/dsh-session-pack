@@ -482,3 +482,29 @@ Codex Desktop 的 `thread_turns` 来自 `event_msg` 的 `task_started` / `task_c
 
 实测 `migrate-rollouts --apply`：`agentMessage 198 / commandExecution 635 / userMessage 39`，
 `thread_turns 39`，`history_mode: paginated`。
+
+## 1.8.0 —— Codex 插件（MCP + skill）
+
+Codex 没有 DSH 那种「前端 slot」扩展 API，所以本插件以 **Codex 插件**形式发布：
+`.codex-plugin/plugin.json` + `.mcp.json`（MCP server）+ `skills/`。
+
+仓库自带一个本地 marketplace（`.agents/plugins/marketplace.json`），安装：
+
+```bash
+codex plugin marketplace add elfaw775/dsh-session-pack        # 或用本地路径
+codex plugin add dsh-session-pack@dsh-session-pack
+# 重启 Codex 桌面端
+```
+
+装好后 Codex 会看到 MCP server `dsh_session_pack` 的 5 个工具：
+
+| 工具 | 作用 |
+| --- | --- |
+| `list_dsh_sessions` | 列出 DSH 会话（id / 标题 / 工作区 / 消息数） |
+| `list_codex_sessions` | 列出 Codex rollout 会话 |
+| `export_dsh_session_to_codex` | DSH 会话 → Codex 线程：写 rollout、补 `state_5.sqlite` 的 threads 行、跑 `codex migrate-rollouts --apply` |
+| `import_codex_session_to_dsh` | Codex 会话 → DSH：转事件、写 DSH 日志、挂到工作区（带备份） |
+| `pack_dsh_sessions` | 打包一个或全部 DSH 会话为 ZIP |
+
+在 Codex 对话里直接说「把这条 DSH 会话导出到 Codex」「把 Codex 的某某会话导进 DSH」「打包所有 DSH 会话」
+即可（由 skill 引导调用）。没有设置页/按钮——Codex 不提供这种 UI 扩展点。

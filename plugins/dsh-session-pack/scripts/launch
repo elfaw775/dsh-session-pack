@@ -1,0 +1,12 @@
+#!/bin/sh
+# 找到 node 再启动 MCP server：Codex 桌面端不一定继承交互 shell 的 PATH。
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+for p in "$DSH_NODE" \
+         "$(command -v node 2>/dev/null)" \
+         /opt/homebrew/bin/node /usr/local/bin/node \
+         "$HOME/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node" \
+         "$HOME/.local/share/fnm/aliases/default/bin/node"; do
+  [ -n "$p" ] && [ -x "$p" ] && exec "$p" "$here/../server.mjs" "$@"
+done
+echo "dsh-session-pack: node not found (set DSH_NODE to a node >=22 binary)" >&2
+exit 1

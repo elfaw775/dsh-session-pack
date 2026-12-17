@@ -1,0 +1,22 @@
+{
+  "name": "dsh-session-pack",
+  "version": "1.8.0",
+  "description": "Import/export sessions between DeepSeek Harness (DSH) and Codex, and pack DSH sessions into a ZIP archive.",
+  "author": {
+    "name": "elfaw775"
+  },
+  "homepage": "https://github.com/elfaw775/dsh-session-pack",
+  "repository": "https://github.com/elfaw775/dsh-session-pack",
+  "license": "MIT",
+  "keywords": ["dsh", "deepseek-harness", "session", "migration", "archive"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "DSH Session Pack",
+    "shortDescription": "Move sessions between DSH and Codex",
+    "longDescription": "List DeepSeek Harness sessions, export one into a Codex thread, import a Codex thread into DSH, or pack every DSH session into a ZIP archive. Codex has no settings-page slot API, so these actions are exposed as MCP tools that the assistant calls from the conversation.",
+    "developerName": "elfaw775",
+    "category": "Developer Tools",
+    "capabilities": ["Read", "Write"]
+  }
+}
