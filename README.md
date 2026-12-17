@@ -519,3 +519,5 @@ Codex 线程（rollout + `state_5.sqlite` threads 行 + `codex migrate-rollouts 
 - 返回：`imported[]`（codexSessionId、title、rolloutPath）、`skipped[]`、`failed[]`、`migrated`、`summaries`（每线程的 item/turn 统计）
 
 在 Codex 里直接说「把这个 ZIP 导入 Codex：/Users/…/dsh-pack-all-….zip」即可。
+
+ZIP 里没有真人用户消息的会话会被跳过（导入后不会有可显示的轮次），原因写在 `skipped[]` 里。

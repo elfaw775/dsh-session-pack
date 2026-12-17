@@ -31,7 +31,7 @@ import { writeCodexSession, writeCodexRolloutFromRecords } from './lib/sources/t
 import { decompressFrames } from './lib/engine.js';
 import { ZipReader } from './lib/zip.js';
 
-const VERSION = '1.9.0';
+const VERSION = '1.9.1';
 const DSH_HOME = () => resolveDshHome(process.env.DSH_HOME);
 const CODEX_HOME = () => path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
 
@@ -503,6 +503,10 @@ async function callTool(name, args = {}) {
       const head = item.records[0];
       const uuid = String(head.id).replace(/^session-/, '');
       try {
+        if (!item.records.some((r) => r.type === 'user/message' && (r.data?.source?.kind ?? 'user') === 'user')) {
+          skipped.push({ codexSessionId: uuid, reason: '没有真人用户消息，跳过（不会形成有效轮次）' });
+          continue;
+        }
         if ((await threadExists(codexHome, uuid)) && args.replace !== true) {
           skipped.push({ codexSessionId: uuid, reason: 'Codex 已有同名线程（传 replace: true 可覆盖）' });
           continue;
