@@ -471,3 +471,14 @@ item 类型: [('agentMessage', 191), ('commandExecution', 616), ('userMessage', 
 
 注意：迁移要求线程空闲（`except busy: already has an active writer`），Codex 桌面端
 开着该线程时需先退出再迁移。
+
+## 1.7.3 —— 轮次（task_started / task_complete）
+
+Codex Desktop 的 `thread_turns` 来自 `event_msg` 的 `task_started` / `task_complete`，
+1.7.2 缺这两个事件，迁移后 items 有了但 turns=0。现在 `export --to codex` 每轮补：
+
+- `task_started`：`{turn_attribution:{turn_id, turn_trigger:'composer', …}, turn_id, root_turn_id, started_at, model_context_window:258400, collaboration_mode_kind:'default'}`
+- `task_complete`：`{root_turn_id, turn_id, last_agent_message, started_at, completed_at, duration_ms, time_to_first_token_ms}`
+
+实测 `migrate-rollouts --apply`：`agentMessage 198 / commandExecution 635 / userMessage 39`，
+`thread_turns 39`，`history_mode: paginated`。

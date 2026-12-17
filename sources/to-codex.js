@@ -46,8 +46,35 @@ export function dshRecordsToCodexRecords(records) {
 
   let model = 'unknown';
   let turnId = null;
+  let turnStartedAt = null;
+  let lastEventAt = null;
+  let lastAgentText = null;
   /** Codex 桌面端的线程项来自 event_msg item_completed；工具调用要等结果一起成项。 */
   const pendingCalls = new Map();
+
+  /** 结束当前轮次（Codex 用它生成 thread_turns）。 */
+  const completeTurn = (at) => {
+    if (!turnId) return;
+    const started = turnStartedAt ?? Date.parse(iso(head.createdAt));
+    const completed = at ?? started;
+    out.push({
+      timestamp: iso(completed),
+      type: 'event_msg',
+      payload: {
+        type: 'task_complete',
+        root_turn_id: turnId,
+        turn_id: turnId,
+        last_agent_message: lastAgentText ?? '',
+        started_at: Math.floor(started / 1000),
+        completed_at: Math.floor(completed / 1000),
+        duration_ms: Math.max(0, completed - started),
+        time_to_first_token_ms: 0,
+      },
+    });
+    turnId = null;
+    turnStartedAt = null;
+    lastAgentText = null;
+  };
 
   /** 写一条 item_completed 事件（Codex Desktop 的线程时间线就从这里来）。 */
   const emitItem = (ts, item, extra = {}) => {
@@ -68,6 +95,7 @@ export function dshRecordsToCodexRecords(records) {
 
   for (const r of records) {
     const ts = iso(r.time ?? head.createdAt);
+    lastEventAt = Date.parse(ts);
     if (r.type === 'request/header') {
       const config = r.data?.header?.config;
       if (config?.model) model = config.model;
@@ -78,7 +106,23 @@ export function dshRecordsToCodexRecords(records) {
       if ((r.data?.source?.kind ?? 'user') !== 'user') continue;
       const text = (r.data?.content ?? []).filter((b) => b?.type === 'text').map((b) => b.text).join('\n').trim();
       if (!text) continue;
+      completeTurn(lastEventAt);
       turnId = newId();
+      turnStartedAt = Date.parse(ts);
+      lastAgentText = null;
+      out.push({
+        timestamp: ts,
+        type: 'event_msg',
+        payload: {
+          type: 'task_started',
+          turn_attribution: { turn_id: turnId, turn_trigger: 'composer', parent_turn_id: null, initiating_agent_path: null, root_turn_id: turnId },
+          turn_id: turnId,
+          root_turn_id: turnId,
+          started_at: Math.floor(turnStartedAt / 1000),
+          model_context_window: 258400,
+          collaboration_mode_kind: 'default',
+        },
+      });
       out.push({ timestamp: ts, type: 'response_item', payload: { type: 'message', id: `msg_${newId()}`, role: 'user', content: [{ type: 'input_text', text }] } });
       emitItem(ts, {
         type: 'UserMessage',
@@ -100,6 +144,7 @@ export function dshRecordsToCodexRecords(records) {
           out.push({ timestamp: ts, type: 'response_item', payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: block.text }] } });
         } else if (block.type === 'text' && block.text) {
           out.push({ timestamp: ts, type: 'response_item', payload: { type: 'message', id: `msg_${newId()}`, role: 'assistant', content: [{ type: 'output_text', text: block.text }] } });
+          lastAgentText = block.text;
           emitItem(ts, {
             type: 'AgentMessage',
             id: `msg_${newId()}`,
@@ -149,6 +194,7 @@ export function dshRecordsToCodexRecords(records) {
       });
     }
   }
+  completeTurn(lastEventAt);
   return out;
 }
 
