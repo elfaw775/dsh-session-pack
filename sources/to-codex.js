@@ -32,8 +32,10 @@ export function dshRecordsToCodexRecords(records) {
     type: 'session_meta',
     payload: {
       id: uuid,
+      session_id: uuid,
       timestamp: iso(head.createdAt),
       cwd: head.cwd ?? os.homedir(),
+      runtime_workspace_roots: [head.cwd ?? os.homedir()],
       originator: 'codex_cli_rs',
       cli_version: CLI_VERSION,
       instructions: null,

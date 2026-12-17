@@ -401,25 +401,44 @@ export function readCodexSessions(root = path.join(os.homedir(), '.codex', 'sess
         const { text } = flattenContent(
           (payload.content ?? []).map((b) => ({ ...b, type: b.type === 'input_text' || b.type === 'output_text' ? 'text' : b.type })),
         );
-        if (role === 'user' && text) ir.messages.push({ role: 'user', text, thinking: '', ts });
-        else if (role === 'assistant' && text) ir.messages.push({ role: 'assistant', text, thinking: '', ts });
+        if (role === 'user') {
+          // Codex 把 environment_context / user_instructions 也写成 user 消息，它们不是对话
+          if (text && !/^<(environment_context|user_instructions|INSTRUCTIONS)[>\s]/.test(text)) {
+            ir.messages.push({ role: 'user', text, thinking: '', ts });
+          }
+        } else if (role === 'assistant' && text) ir.messages.push({ role: 'assistant', text, thinking: '', ts });
       } else if (kind === 'reasoning') {
         const parts = [];
         for (const b of payload.summary ?? []) if (b?.text) parts.push(b.text);
         for (const b of payload.content ?? []) if (b?.text) parts.push(b.text);
         const thinking = parts.join('\n').trim();
         if (thinking) ir.messages.push({ role: 'assistant', text: '', thinking, ts });
-      } else if (kind === 'function_call') {
+      } else if (kind === 'function_call' || kind === 'custom_tool_call') {
+        const rawArgs = kind === 'custom_tool_call' ? payload.input ?? payload.arguments : payload.arguments;
         ir.messages.push({
           role: 'assistant',
           text: '',
           thinking: '',
           ts,
-          toolCalls: [{ id: payload.call_id ?? cryptoRandomId(), name: payload.name ?? 'tool', arguments: typeof payload.arguments === 'string' ? payload.arguments : JSON.stringify(payload.arguments ?? {}) }],
+          toolCalls: [{
+            id: payload.call_id ?? payload.id ?? cryptoRandomId(),
+            name: payload.name ?? payload.tool_name ?? kind,
+            arguments: typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? {}),
+          }],
         });
-      } else if (kind === 'function_call_output') {
-        const text = typeof payload.output === 'string' ? payload.output : JSON.stringify(payload.output ?? '');
-        ir.messages.push({ role: 'tool', callId: payload.call_id ?? null, text, isError: false, ts });
+      } else if (kind === 'function_call_output' || kind === 'custom_tool_call_output') {
+        const rawOut = payload.output ?? payload.result ?? '';
+        const text = typeof rawOut === 'string' ? rawOut : JSON.stringify(rawOut);
+        ir.messages.push({ role: 'tool', callId: payload.call_id ?? null, text, isError: payload.is_error === true, ts });
+      } else if (kind === 'local_shell_call') {
+        const action = payload.action ?? {};
+        ir.messages.push({
+          role: 'assistant',
+          text: '',
+          thinking: '',
+          ts,
+          toolCalls: [{ id: payload.call_id ?? cryptoRandomId(), name: 'local_shell', arguments: JSON.stringify(action) }],
+        });
       }
     }
     if (!ir.messages.length && eventMessages.length) {

@@ -429,3 +429,19 @@ codex migrate-rollouts --apply
   `--apply` → `1 migrated`，`thread_history_1.sqlite` 记录到 `next_rollout_ordinal=3`
 - DSH 会话 `export --to codex`（345 行）→ Codex 同样 `1 eligible` / `1 migrated`
 - 再导回 DSH：863 条记录、113/113 工具调用，第一帧 + 语法校验通过
+
+## 1.7.1 —— 对齐 Codex Desktop 0.178 的真实 rollout
+
+拿用户本机 Codex Desktop 产生的真实会话（`rollout-2026-12-17T16-14-02-…jsonl`，47 行）比对后修正：
+
+- **工具调用形态**：Codex 用 `custom_tool_call`（字段 `input`）/ `custom_tool_call_output`，
+  不是 `function_call`。两种都要支持，现在都认。
+- **注入过滤**：Codex 把 `<environment_context>`、`<user_instructions>` 也写成 `role: user` 的
+  `response_item`，这些不是对话（否则标题会变成 environment_context）。现在按前缀跳过。
+- **session_meta 补字段**：`session_id`、`runtime_workspace_roots`（Codex 0.178 会读）；
+  原有 `id` 保留。
+- 其余记录类型（`world_state`、`token_usage_record`、`event_msg` 的 task_*/token_count、
+  `additional_tools`、`configuration_update`）与消息无关，忽略。
+
+实测：真实会话（1 用户 / 6 助手 / 4 工具）→ DSH 33 条记录、语法通过、4/4 工具对；
+DSH 会话 → Codex（1857 行）→ `codex migrate-rollouts` `1 eligible` + `--apply` `1 migrated`。
