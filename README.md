@@ -445,3 +445,29 @@ codex migrate-rollouts --apply
 
 实测：真实会话（1 用户 / 6 助手 / 4 工具）→ DSH 33 条记录、语法通过、4/4 工具对；
 DSH 会话 → Codex（1857 行）→ `codex migrate-rollouts` `1 eligible` + `--apply` `1 migrated`。
+
+## 1.7.2 —— 补上 Codex Desktop 的时间线项
+
+Codex Desktop 0.178 的对话界面不直接读 `response_item`，而是读
+`event_msg` 的 `item_completed`（`UserMessage` / `AgentMessage` / `CommandExecution`）。
+1.7.1 只写了 `response_item`，所以迁移后只剩用户消息、助手回复和工具调用全丢。
+
+现在 `export --to codex` 同时写：
+
+- `UserMessage`：`{type:UserMessage, id, client_id, content:[{type:'text', text, text_elements:[]}]}`
+- `AgentMessage`：`{type:AgentMessage, id:'msg_…', content:[{type:'Text', text}], phase:'final_answer'}`
+  （**phase 必须是 `final_answer` 或 `commentary`**，写 `final` 会被迁移丢弃）
+- `CommandExecution`：`{type:CommandExecution, id:'exec-…', command:[…], cwd:'file://…',
+  parsed_cmd:[…], source:'unified_exec_startup', status, aggregated_output, exit_code}`
+  由 DSH 的 `tool/call` + `tool/result` 配对生成
+
+并把 `turn_context` 补上 `turn_id` / `root_turn_id`。
+
+实测（Codex 0.178 的 `migrate-rollouts --apply`）：
+
+```
+item 类型: [('agentMessage', 191), ('commandExecution', 616), ('userMessage', 38)]
+```
+
+注意：迁移要求线程空闲（`except busy: already has an active writer`），Codex 桌面端
+开着该线程时需先退出再迁移。

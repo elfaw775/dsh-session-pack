@@ -9,6 +9,7 @@
  *   { timestamp, type: 'event_msg', payload: { type: 'user_message', message } }
  *   { timestamp, type: 'turn_context', payload: { cwd, model, effort, summary } }
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,6 +27,7 @@ export function dshRecordsToCodexRecords(records) {
   const head = records[0] ?? {};
   const uuid = String(head.id ?? '').replace(/^session-/, '') || `00000000-0000-0000-0000-000000000000`;
   const iso = (ms) => new Date(Number.isFinite(ms) ? ms : Date.now()).toISOString();
+  const newId = () => crypto.randomUUID();
   const out = [];
   out.push({
     timestamp: iso(head.createdAt),
@@ -43,6 +45,27 @@ export function dshRecordsToCodexRecords(records) {
   });
 
   let model = 'unknown';
+  let turnId = null;
+  /** Codex 桌面端的线程项来自 event_msg item_completed；工具调用要等结果一起成项。 */
+  const pendingCalls = new Map();
+
+  /** 写一条 item_completed 事件（Codex Desktop 的线程时间线就从这里来）。 */
+  const emitItem = (ts, item, extra = {}) => {
+    out.push({
+      timestamp: ts,
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        thread_id: uuid,
+        turn_id: turnId,
+        item,
+        ...extra,
+        started_at_ms: Date.parse(ts),
+        completed_at_ms: Date.parse(ts),
+      },
+    });
+  };
+
   for (const r of records) {
     const ts = iso(r.time ?? head.createdAt);
     if (r.type === 'request/header') {
@@ -55,12 +78,18 @@ export function dshRecordsToCodexRecords(records) {
       if ((r.data?.source?.kind ?? 'user') !== 'user') continue;
       const text = (r.data?.content ?? []).filter((b) => b?.type === 'text').map((b) => b.text).join('\n').trim();
       if (!text) continue;
-      out.push({ timestamp: ts, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } });
-      out.push({ timestamp: ts, type: 'event_msg', payload: { type: 'user_message', message: text } });
+      turnId = newId();
+      out.push({ timestamp: ts, type: 'response_item', payload: { type: 'message', id: `msg_${newId()}`, role: 'user', content: [{ type: 'input_text', text }] } });
+      emitItem(ts, {
+        type: 'UserMessage',
+        id: newId(),
+        client_id: newId(),
+        content: [{ type: 'text', text, text_elements: [] }],
+      });
       out.push({
         timestamp: ts,
         type: 'turn_context',
-        payload: { cwd: head.cwd ?? os.homedir(), model, effort: 'medium', summary: 'auto' },
+        payload: { turn_id: turnId, root_turn_id: turnId, cwd: head.cwd ?? os.homedir(), model, effort: 'medium', summary: 'auto' },
       });
       continue;
     }
@@ -70,13 +99,22 @@ export function dshRecordsToCodexRecords(records) {
         if (block.type === 'reasoning' && block.text) {
           out.push({ timestamp: ts, type: 'response_item', payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: block.text }] } });
         } else if (block.type === 'text' && block.text) {
-          out.push({ timestamp: ts, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: block.text }] } });
+          out.push({ timestamp: ts, type: 'response_item', payload: { type: 'message', id: `msg_${newId()}`, role: 'assistant', content: [{ type: 'output_text', text: block.text }] } });
+          emitItem(ts, {
+            type: 'AgentMessage',
+            id: `msg_${newId()}`,
+            content: [{ type: 'Text', text: block.text }],
+            phase: 'final_answer',
+          }, { content_token_count: 0 });
         } else if (block.type === 'tool-call') {
+          const callId = block.id ?? `call_${newId()}`;
+          const rawArgs = typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? {});
           out.push({
             timestamp: ts,
             type: 'response_item',
-            payload: { type: 'function_call', name: block.name ?? 'tool', arguments: typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? {}), call_id: block.id ?? `call_${Math.random().toString(36).slice(2, 12)}` },
+            payload: { type: 'function_call', name: block.name ?? 'tool', arguments: rawArgs, call_id: callId },
           });
+          pendingCalls.set(callId, { name: block.name ?? 'tool', rawArgs, startedAt: ts, itemId: `exec-${newId()}` });
         }
       }
       continue;
@@ -84,7 +122,31 @@ export function dshRecordsToCodexRecords(records) {
     if (r.type === 'tool/result') {
       const message = r.data?.message ?? {};
       const text = (message.content ?? []).filter((b) => b?.type === 'text').map((b) => b.text).join('\n');
-      out.push({ timestamp: ts, type: 'response_item', payload: { type: 'function_call_output', call_id: message.toolCallId ?? null, output: text } });
+      const callId = message.toolCallId ?? null;
+      out.push({ timestamp: ts, type: 'response_item', payload: { type: 'function_call_output', call_id: callId, output: text } });
+      const call = callId ? pendingCalls.get(callId) : null;
+      if (callId) pendingCalls.delete(callId);
+      const cwd = head.cwd ?? os.homedir();
+      let argv;
+      try {
+        const parsed = JSON.parse(call?.rawArgs ?? '{}');
+        argv = typeof parsed?.command === 'string' ? ['/bin/zsh', '-lc', parsed.command] : [call?.name ?? 'tool', call?.rawArgs ?? ''];
+      } catch {
+        argv = [call?.name ?? 'tool', call?.rawArgs ?? ''];
+      }
+      emitItem(ts, {
+        type: 'CommandExecution',
+        id: call?.itemId ?? `exec-${newId()}`,
+        process_id: null,
+        command: argv,
+        cwd: `file://${cwd}`,
+        parsed_cmd: [{ type: 'unknown', cmd: argv[argv.length - 1] ?? '' }],
+        source: 'unified_exec_startup',
+        status: message.isError === true ? 'failed' : 'completed',
+        aggregated_output: text,
+        exit_code: message.isError === true ? 1 : 0,
+        duration: { secs: 0, nanos: 0 },
+      });
     }
   }
   return out;
