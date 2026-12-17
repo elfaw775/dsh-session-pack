@@ -385,3 +385,47 @@ turn/start → step/start → user/message → assistant/message → step/end
   导入即出现在侧边栏、无需重启
 - 显式 `targetCwd`（设置页「导入到本机工作区」勾选）仍然优先级最高
 - 没传 `fallbackCwd` 时保持原行为（不改挂，只告警），三种路径都有测试覆盖
+
+## 1.7.0 —— Codex 双向
+
+### Codex → DSH
+
+```bash
+dsh-session-pack import --source codex --list
+dsh-session-pack import --source codex --session <uuid/前缀> --cwd <工作区>
+```
+
+读 `~/.codex/sessions/**/rollout-*.jsonl`（也可 `--root` 指定目录）：
+
+- `session_meta` → 会话头（id / cwd / 时间）
+- `response_item` 的 `message`（input_text/output_text）→ 用户/助手消息
+- `reasoning.summary` → 思考过程
+- `function_call` / `function_call_output` → `tool/call` / `tool/result`（按 call_id 配对）
+- `event_msg` 与 `response_item` 重复，只有在没有任何 `response_item` 消息时才回退使用
+
+### DSH → Codex
+
+```bash
+dsh-session-pack export --to codex --session <id/前缀>      # 写到 ~/.codex
+dsh-session-pack export --to codex --all                     # 全部会话
+dsh-session-pack export --to codex --session <id> --codex-home <目录>
+```
+
+产出 `~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-<时间>-<uuid>.jsonl`，
+只写真人 `user/message`（runtime-context/skill-catalog 这类注入不写），
+助手文本 / 思考 / 工具调用全部转成 `response_item`。
+
+写完让 Codex 收录：
+
+```bash
+codex migrate-rollouts --apply
+```
+
+（Codex 0.178 起线程历史存 SQLite，rollout 需要迁移一次；旧版 Codex 直接读 rollout。）
+
+### 验证（真实 Codex CLI 0.178.0）
+
+- 我手写的 rollout → `codex migrate-rollouts`：`1 eligible, 0 failed`；
+  `--apply` → `1 migrated`，`thread_history_1.sqlite` 记录到 `next_rollout_ordinal=3`
+- DSH 会话 `export --to codex`（345 行）→ Codex 同样 `1 eligible` / `1 migrated`
+- 再导回 DSH：863 条记录、113/113 工具调用，第一帧 + 语法校验通过

@@ -324,6 +324,118 @@ export function readClaudeCodeSessions(root = path.join(os.homedir(), '.claude',
   return out;
 }
 
+// ---------------------------------------------------------------- Codex（rollout JSONL）
+
+/**
+ * 读取 Codex CLI 的 rollout 会话：`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
+ * 记录形态：
+ *   { type: 'session_meta', payload: { id, timestamp, cwd, ... } }
+ *   { type: 'response_item', payload: { type: 'message', role, content:[{type:'input_text'|'output_text', text}] } }
+ *   { type: 'response_item', payload: { type: 'reasoning', summary:[{type:'summary_text', text}] } }
+ *   { type: 'response_item', payload: { type: 'function_call', name, arguments, call_id } }
+ *   { type: 'response_item', payload: { type: 'function_call_output', call_id, output } }
+ *   { type: 'turn_context', payload: { cwd, model, ... } }
+ * `event_msg` 里的 user_message/agent_message 与 response_item 重复，默认忽略（没有 response_item 时才回退使用）。
+ * @param {string} [root] - 默认 ~/.codex/sessions
+ */
+export function readCodexSessions(root = path.join(os.homedir(), '.codex', 'sessions')) {
+  const files = [];
+  const walk = (dir, depth) => {
+    if (depth > 6) return;
+    let items;
+    try {
+      items = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      const abs = path.join(dir, item.name);
+      if (item.isDirectory()) walk(abs, depth + 1);
+      else if (item.name.endsWith('.jsonl')) files.push(abs);
+    }
+  };
+  walk(root, 0);
+
+  const out = [];
+  for (const file of files) {
+    const ir = { source: 'codex', file, id: path.basename(file, '.jsonl'), cwd: null, startedAt: null, title: null, messages: [] };
+    const eventMessages = [];
+    let uuid = null;
+    let raw;
+    try {
+      raw = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      let rec;
+      try {
+        rec = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const payload = rec.payload ?? {};
+      const ts = toMs(rec.timestamp ?? payload.timestamp);
+      if (rec.type === 'session_meta') {
+        uuid = payload.id ?? uuid;
+        ir.cwd = payload.cwd ?? ir.cwd;
+        ir.startedAt = toMs(payload.timestamp ?? rec.timestamp);
+        continue;
+      }
+      if (rec.type === 'turn_context') {
+        if (!ir.cwd && payload.cwd) ir.cwd = payload.cwd;
+        continue;
+      }
+      if (rec.type === 'event_msg') {
+        const t = payload.type;
+        if ((t === 'user_message' || t === 'agent_message') && typeof payload.message === 'string' && payload.message) {
+          eventMessages.push({ role: t === 'user_message' ? 'user' : 'assistant', text: payload.message, ts });
+        }
+        continue;
+      }
+      if (rec.type !== 'response_item') continue;
+      const kind = payload.type;
+      if (kind === 'message') {
+        const role = payload.role;
+        const { text } = flattenContent(
+          (payload.content ?? []).map((b) => ({ ...b, type: b.type === 'input_text' || b.type === 'output_text' ? 'text' : b.type })),
+        );
+        if (role === 'user' && text) ir.messages.push({ role: 'user', text, thinking: '', ts });
+        else if (role === 'assistant' && text) ir.messages.push({ role: 'assistant', text, thinking: '', ts });
+      } else if (kind === 'reasoning') {
+        const parts = [];
+        for (const b of payload.summary ?? []) if (b?.text) parts.push(b.text);
+        for (const b of payload.content ?? []) if (b?.text) parts.push(b.text);
+        const thinking = parts.join('\n').trim();
+        if (thinking) ir.messages.push({ role: 'assistant', text: '', thinking, ts });
+      } else if (kind === 'function_call') {
+        ir.messages.push({
+          role: 'assistant',
+          text: '',
+          thinking: '',
+          ts,
+          toolCalls: [{ id: payload.call_id ?? cryptoRandomId(), name: payload.name ?? 'tool', arguments: typeof payload.arguments === 'string' ? payload.arguments : JSON.stringify(payload.arguments ?? {}) }],
+        });
+      } else if (kind === 'function_call_output') {
+        const text = typeof payload.output === 'string' ? payload.output : JSON.stringify(payload.output ?? '');
+        ir.messages.push({ role: 'tool', callId: payload.call_id ?? null, text, isError: false, ts });
+      }
+    }
+    if (!ir.messages.length && eventMessages.length) {
+      for (const m of eventMessages) ir.messages.push({ role: m.role, text: m.text, thinking: '', ts: m.ts });
+    }
+    if (!ir.messages.some((m) => m.role === 'user')) continue;
+    if (uuid) ir.id = uuid;
+    else ir.id = ir.id.replace(/^rollout-[^-]+-/, '');
+    if (!ir.startedAt) ir.startedAt = Date.now();
+    const firstUser = ir.messages.find((m) => m.role === 'user');
+    ir.title = firstUser ? firstUser.text.slice(0, 40).replace(/\s+/g, ' ') : '(无标题)';
+    out.push(ir);
+  }
+  return out;
+}
+
 /** 按来源分派。 */
 export function readSessions(source, options = {}) {
   if (source === 'openclaw') {
@@ -332,5 +444,6 @@ export function readSessions(source, options = {}) {
   }
   if (source === 'pi') return readPiSessions(options.root);
   if (source === 'claude-code') return readClaudeCodeSessions(options.root);
+  if (source === 'codex') return readCodexSessions(options.root);
   throw new Error(`不支持的来源：${source}`);
 }

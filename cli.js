@@ -8,18 +8,20 @@
  *   dsh-session-pack peek <zip>
  *   dsh-session-pack list [--out <目录>]
   dsh-session-pack repair [--dsh-home <DSH目录>] [--dry-run]   # 修复历史版本写坏的日志
-  dsh-session-pack import --source openclaw|pi|claude-code [--list] [--session <id前缀>]
+  dsh-session-pack import --source openclaw|pi|claude-code|codex [--list] [--session <id前缀>]
                           [--db <sqlite文件>] [--root <目录>] [--dsh-home <DSH目录>]
                           [--cwd <工作区>] [--overwrite] [--dry-run] [--limit N]   # 把别家的会话转成 DSH 会话
+  dsh-session-pack export --to codex [--session <id前缀>] [--all] [--codex-home <目录>] [--dry-run]  # DSH 会话写成 Codex rollout
  */
 import os from 'node:os';
 import path from 'node:path';
-import { pack, restore, listZips, listRestorable, fmtBytes, resolveDshHome, repairSessionLogs, defaultWorkspacePath } from './engine.js';
+import { pack, restore, listZips, listRestorable, fmtBytes, resolveDshHome, repairSessionLogs, defaultWorkspacePath, discoverSessions } from './engine.js';
 import { readSessions } from './sources/index.js';
 import { writeDshSession, toDshRecords } from './sources/to-dsh.js';
+import { writeCodexSession } from './sources/to-codex.js';
 
 function parse(argv) {
-  const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-cwd', '--fallback-cwd', '--source', '--db', '--root', '--session', '--limit', '--cwd']);
+  const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-cwd', '--fallback-cwd', '--source', '--db', '--root', '--session', '--limit', '--cwd', '--to', '--codex-home']);
   const flags = new Set();
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
@@ -44,9 +46,10 @@ const USAGE = `dsh-session-pack —— 把 DSH 会话打包成 ZIP，或从 ZIP 
   dsh-session-pack peek <zip>
   dsh-session-pack list [--out <目录>]
   dsh-session-pack repair [--dsh-home <DSH目录>] [--dry-run]   # 修复历史版本写坏的日志
-  dsh-session-pack import --source openclaw|pi|claude-code [--list] [--session <id前缀>]
+  dsh-session-pack import --source openclaw|pi|claude-code|codex [--list] [--session <id前缀>]
                           [--db <sqlite文件>] [--root <目录>] [--dsh-home <DSH目录>]
                           [--cwd <工作区>] [--overwrite] [--dry-run] [--limit N]   # 把别家的会话转成 DSH 会话
+  dsh-session-pack export --to codex [--session <id前缀>] [--all] [--codex-home <目录>] [--dry-run]  # DSH 会话写成 Codex rollout
 
 默认 DSH 目录：$DSH_HOME，未设置则 ~/.dsh
 默认输出目录：~/Downloads/dsh-session-pack
@@ -177,6 +180,40 @@ async function main() {
     process.stdout.write(`\n合计：${cli.flags.has('--dry-run') ? '可转换' : '已写入'} ${ok} 个，跳过 ${skipped} 个，失败 ${failures.length} 个\n`);
     for (const f of failures.slice(0, 10)) process.stdout.write(`  ✗ ${f.id} — ${f.reason}\n`);
     return failures.length && !ok ? 1 : 0;
+  }
+
+  if (cmd === 'export') {
+    const to = cli.get('--to');
+    if (to !== 'codex') {
+      process.stderr.write('目前只支持：export --to codex\n');
+      return 2;
+    }
+    if (!cli.flags.has('--all') && !cli.get('--session')) {
+      process.stderr.write('需要 --session <id前缀> 或 --all\n');
+      return 2;
+    }
+    const all = discoverSessions(dshHome);
+    const wanted = cli.get('--session');
+    const targets = wanted ? all.filter((s) => s.id === wanted || s.id.startsWith(wanted)) : all;
+    if (!targets.length) {
+      process.stderr.write(`没有匹配的 DSH 会话：${wanted ?? ''}\n`);
+      return 1;
+    }
+    let ok = 0;
+    const failed = [];
+    for (const s of targets) {
+      try {
+        const r = writeCodexSession(s.file, { codexHome: cli.get('--codex-home'), dryRun: cli.flags.has('--dry-run') });
+        ok++;
+        if (ok <= 8) process.stdout.write(`  ${cli.flags.has('--dry-run') ? '可写入' : '已写入'} ${s.id} → ${r.path}（${r.lines} 行）\n`);
+      } catch (error) {
+        failed.push({ id: s.id, reason: error?.message ?? String(error) });
+      }
+    }
+    process.stdout.write(`\n合计：${cli.flags.has('--dry-run') ? '可写入' : '已写入'} ${ok} 个，失败 ${failed.length} 个\n`);
+    for (const f of failed.slice(0, 5)) process.stdout.write(`  ✗ ${f.id} — ${f.reason}\n`);
+    process.stdout.write('写入后运行 codex migrate-rollouts --apply 让 Codex 收录（新版 Codex 用 SQLite 线程历史）。\n');
+    return failed.length && !ok ? 1 : 0;
   }
 
   if (cmd === 'repair') {
