@@ -143,6 +143,14 @@ function resolveWorkspaceRegistry(ctx) {
   return null;
 }
 
+/** Windows 路径大小写不敏感，统一比较。 */
+function samePath(a, b) {
+  if (!a || !b) return false;
+  const na = path.resolve(a);
+  const nb = path.resolve(b);
+  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
 /**
  * 把会话挂进它 cwd 对应的已注册工作区（走 DSH 官方 API，顺带用 DSH 的读取器校验会话头）。
  * @param ctx - Host 上下文
@@ -165,7 +173,15 @@ async function attachSessionToWorkspace(ctx, sessionId, dshHome) {
   } catch {
     cwd = null;
   }
-  let target = cwd ? workspaces.find((w) => w.path === cwd) : undefined;
+  let target = cwd ? workspaces.find((w) => samePath(w.path, cwd)) : undefined;
+  // 路径大小写/Git 软链等差异交给注册表自己做规范化匹配
+  if (!target && cwd && typeof registry.resolveByPath === 'function') {
+    try {
+      target = await registry.resolveByPath(cwd);
+    } catch {
+      /* 找不到就继续走新建 */
+    }
+  }
   let createdWorkspace = false;
   if (!target && cwd) {
     // 目标工作区不存在：建目录并用官方 API 新建一个工作区（导入批量会话时不用先手工建工作区）
@@ -186,6 +202,49 @@ async function attachSessionToWorkspace(ctx, sessionId, dshHome) {
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
+}
+
+/**
+ * 把所有会话（或 cwd 等于指定路径的会话）批量挂进各自/指定的工作区。
+ * 用于导入后侧边栏仍显示「未分组」的补救：不需要逐个 attach。
+ * @param ctx - Host 上下文
+ * @param dshHome - DSH home
+ * @param {object} [options]
+ * @param {string} [options.cwd] - 只处理 cwd 等于该路径的会话（缺省=所有会话）
+ * @param {boolean} [options.dryRun]
+ */
+async function attachAllSessions(ctx, dshHome, options = {}) {
+  const registry = resolveWorkspaceRegistry(ctx);
+  if (!registry) return { ok: false, error: '当前部署没有工作区注册表（workspaceRegistry）' };
+  const onlyCwd = typeof options.cwd === 'string' && options.cwd.trim() ? options.cwd.trim() : null;
+  const sessions = discoverSessions(dshHome);
+  let attached = 0;
+  let already = 0;
+  let skipped = 0;
+  const failed = [];
+  for (const s of sessions) {
+    let cwd = null;
+    try {
+      cwd = readLog(s.file).records[0]?.cwd ?? null;
+    } catch {
+      cwd = null;
+    }
+    if (!cwd || (onlyCwd && !samePath(cwd, onlyCwd))) {
+      skipped += 1;
+      continue;
+    }
+    if (options.dryRun) {
+      const inAny = registry.list().some((w) => (w.sessionIds ?? []).includes(s.id));
+      if (inAny) already += 1;
+      else attached += 1;
+      continue;
+    }
+    const r = await attachSessionToWorkspace(ctx, s.id, dshHome);
+    if (!r.ok) failed.push({ id: s.id, error: r.error });
+    else if (r.already) already += 1;
+    else attached += 1;
+  }
+  return { ok: true, scanned: sessions.length, cwd: onlyCwd, attached, already, skipped, failedCount: failed.length, failedSample: failed.slice(0, 10) };
 }
 
 /**
@@ -369,6 +428,23 @@ export function apply(ctx, config = {}) {
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
       },
       execute: async (args) => attachSessionToWorkspace(ctx, args.sessionId, dshHome),
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: 'attach_all_sessions',
+      description:
+        'Attach many sessions to their workspace at once (create the workspace if its cwd has none). Use it after a bulk ZIP restore when the sessions show up under "未分组": pass cwd to limit to sessions restored into that workspace, or omit it for every session.',
+      parameters: {
+        cwd: { type: 'string', description: 'Only attach sessions whose header cwd equals this path.' },
+        dryRun: { type: 'boolean', description: 'Report what would happen without attaching.' },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+      },
+      execute: async (args) => attachAllSessions(ctx, dshHome, { cwd: args.cwd, dryRun: args.dryRun === true }),
     }),
   );
 
@@ -739,6 +815,16 @@ async function handleCommand(invocation, { dshHome, cfg, runPack, runRestore }) 
   const sub = (words[0] ?? '').toLowerCase();
 
   try {
+    if (sub === 'attach-all' || sub === 'adopt') {
+      const target = words[1];
+      if (!target) return fail('用法：/pack attach-all <工作区路径>  —— 把 cwd 等于该路径的会话全部挂进工作区（工作区不存在则新建）');
+      const r = await attachAllSessions(ctx, dshHome, { cwd: target });
+      if (!r.ok) return fail(r.error);
+      const lines = [`扫描 ${r.scanned} 个会话：新挂载 ${r.attached}，已在工作区 ${r.already}，跳过 ${r.skipped}，失败 ${r.failedCount}`];
+      for (const f of r.failedSample) lines.push(`  ✗ ${f.id} — ${f.error}`);
+      return ok(lines.join('\n'));
+    }
+
     if (sub === 'attach') {
       const target = words[1];
       if (!target) return fail('用法：/pack attach <会话id>');

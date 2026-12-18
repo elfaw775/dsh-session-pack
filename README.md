@@ -538,3 +538,23 @@ ZIP 里没有真人用户消息的会话会被跳过（导入后不会有可显�
 
 实测：`set_default_workspace('/tmp/mcp-default-ws')` 自动生成 DSH 工作区；随后从 Codex 导入的 DSH 会话、
 ZIP 导入的 Codex 线程 cwd 都落在该目录。
+
+## 1.11.0 —— 批量挂载已有会话（修 Windows 未分组）
+
+现象：从 ZIP 还原 150 个会话后，侧边栏仍在「未分组」，并报
+`挂载工作区失败：找不到与会话 cwd 匹配的工作区`。
+
+原因：
+1. 还原后自动挂载需要 DSH 的 `workspaceRegistry`；**1.10.0 之前**的插件不会自动新建工作区
+   （或者 Windows 上 DSH 进程仍在跑更新前的代码，需重启才加载新 Host 代码）。
+2. 还原提示里那句「DSH 会在下次启动时按其 cwd 自动归组」是错的——DSH 的侧边栏只读
+   `workspace.json` 里各工作区的 `sessionIds`，不会自动扫描归组。
+
+修复：
+- 工作区匹配改成 Windows 大小写不敏感，并优先用 `registry.resolveByPath` 规范化后再匹配
+- 新增 `/pack attach-all <工作区路径>` 命令和 `attach_all_sessions` 工具：把 cwd 等于该路径的
+  所有会话批量挂进工作区（不存在则新建），幂等、带 dryRun
+- 去掉误导性提示，改为「若仍显示未分组，用 /pack attach-all <工作区路径> 批量挂载」
+
+Windows 上的补救步骤：升级到 1.11.0 → **重启 DSH 桌面端** → 执行
+`/pack attach-all D:\你的目录\DSH` → 刷新页面。

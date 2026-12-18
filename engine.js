@@ -720,7 +720,7 @@ export async function restore(options) {
     }
 
     if (result.restored.length && !dryRun) {
-      result.note = '会话日志已写入；DSH 会在下次启动时按其 cwd 自动归组到对应工作区';
+      result.note = '会话日志已写入；若侧边栏仍显示「未分组」，用 /pack attach-all <工作区路径> 批量挂载（或重启 DSH 后重试自动挂载）';
     }
     return result;
   } finally {
