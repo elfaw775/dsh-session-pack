@@ -22,6 +22,7 @@ import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { pack, restore, listZips, listRestorable, discoverSessions, readLog, projectKey, fmtBytes, repairSessionLogs, defaultWorkspacePath } from './engine.js';
 import { samePath, ensureWorkspaceAtPath, mergeRestoredWorkspaceState } from './workspace-merge.js';
+import { adaptSessionModels } from './model-adaptation.js';
 
 /** Cordis 插件名。 */
 export const name = 'session-pack';
@@ -125,6 +126,16 @@ function summarizeRestore(r) {
   if (r.workspaceMerge) {
     lines.push(
       `工作区合并：${r.workspaceMerge.mode}，新增成员 ${r.workspaceMerge.attachedSessions}，恢复归档 ${r.workspaceMerge.archivedSessions}，恢复置顶 ${r.workspaceMerge.pinnedSessions}`,
+    );
+  }
+  if (r.modelAdaptation) {
+    const fallback = r.modelAdaptation.environment?.defaultSelection;
+    lines.push(
+      `模型适配：${r.modelAdaptation.adapted} 个会话自动切换`
+      + `${r.modelAdaptation.unchanged ? `，${r.modelAdaptation.unchanged} 个保持原路由` : ''}`
+      + `${r.modelAdaptation.failed ? `，${r.modelAdaptation.failed} 个失败` : ''}`
+      + `${r.modelAdaptation.unresolved ? `，${r.modelAdaptation.unresolved} 个无可用目标模型` : ''}`
+      + `${fallback ? `（目标默认 ${fallback.provider}/${fallback.model}）` : ''}`,
     );
   }
   for (const w of r.warnings.slice(0, 4)) lines.push(`⚠️ ${w}`);
@@ -346,6 +357,32 @@ export function apply(ctx, config = {}) {
     createWorkspaceDirs: cfg.createWorkspaceDirs,
   });
 
+  /**
+   * 还原完成后的统一收尾：
+   * 1. 把写好的会话适配到当前宿主可用模型（原路由不可用时自动切，不再要求用户手动选模型）；
+   * 2. 合并 workspace 状态。
+   *
+   * 两步失败都只记警告，不影响已经写盘的会话日志。
+   */
+  const finalizeRestored = async (report) => {
+    if (report.dryRun || !report.restored?.length) return;
+    try {
+      const modelReport = await adaptSessionModels(ctx, {
+        dshHome,
+        sessionIds: report.restored.map((item) => item.id),
+        dryRun: false,
+      });
+      report.modelAdaptation = modelReport;
+      if (modelReport.warnings?.length) {
+        report.warnings.push(...modelReport.warnings.map((w) => `模型适配提示：${w}`));
+      }
+    } catch (error) {
+      report.warnings.push(`模型适配失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const notes = await attachRestored(report);
+    if (notes.length) report.warnings.push(...notes.map((n) => `合并工作区失败：${n}`));
+  };
+
   const track = (promise) => {
     active.add(promise);
     const retire = () => active.delete(promise);
@@ -381,10 +418,7 @@ export function apply(ctx, config = {}) {
       createWorkspaceDirs: cfg.createWorkspaceDirs,
       fallbackCwd: fallbackCwd(),
     });
-    if (!dryRun && report.restored?.length) {
-      const notes = await attachRestored(report);
-      if (notes.length) report.warnings.push(...notes.map((n) => `合并工作区失败：${n}`));
-    }
+    await finalizeRestored(report);
     return report;
   }
 
@@ -394,7 +428,7 @@ export function apply(ctx, config = {}) {
       ctx.commands.register({
         name: 'pack',
         description: '打包会话为 ZIP（含 workspace.json 快照），或从 ZIP 还原会话并合并工作区状态',
-        input: { hint: '[all|workspace|attach-all [<工作区路径>]|<会话id>|list|peek <zip>|restore <zip> [--target-root <目录>] [--overwrite]]' },
+        input: { hint: '[all|workspace|attach-all [<工作区路径>]|adapt-models [--dry-run]|<会话id>|list|peek <zip>|restore <zip> [--target-root <目录>] [--overwrite]]' },
         handler: (invocation) => track(handleCommand(invocation, { dshHome, cfg, runPack, runRestore })),
       }),
     'session-pack: command',
@@ -509,6 +543,27 @@ export function apply(ctx, config = {}) {
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
       },
       execute: async (args) => unarchiveSessions(ctx, args.sessionIds, { dryRun: args.dryRun === true }),
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: 'adapt_session_models',
+      description:
+        'Adapt session model routes to the current DSH host. For each selected local session it compares the session\'s effective provider/model with the models currently available on this host and, when the original route is not available, records a fallback selection (target default first). Cold sessions get an appended model/selection event; idle live sessions use the Agent model API; running live sessions are skipped. Existing route choices are preserved when still available. Credentials are inspected through the LLM service and never logged.',
+      parameters: {
+        sessionIds: { type: 'array', items: { type: 'string' }, description: 'Optional session IDs to inspect; omit to scan all local sessions.' },
+        dryRun: { type: 'boolean', description: 'Report planned adaptations without writing session logs or calling Agent.model.select().' },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+      },
+      execute: async (args) => adaptSessionModels(ctx, {
+        dshHome,
+        sessionIds: args.sessionIds,
+        dryRun: args.dryRun === true,
+      }),
     }),
   );
 
@@ -641,7 +696,7 @@ export function apply(ctx, config = {}) {
       path: UNPACK_ROUTE,
       methods: ['POST'],
       requestBody: 'buffered',
-      fetch: async (request) => unpackHttpResponse(request, { cfg, dshHome, fallbackCwd: fallbackCwd(), attachRestored }),
+      fetch: async (request) => unpackHttpResponse(request, { cfg, dshHome, fallbackCwd: fallbackCwd(), finalizeRestored }),
     });
     connection.fetch.register({
       path: INFO_ROUTE,
@@ -794,7 +849,7 @@ async function packAllResponse(request, { cfg, dshHome }) {
  * @param deps - 插件配置与 DSH 数据目录
  * @returns 描述还原结果的 JSON Response
  */
-async function unpackHttpResponse(request, { cfg, dshHome, fallbackCwd, attachRestored }) {
+async function unpackHttpResponse(request, { cfg, dshHome, fallbackCwd, finalizeRestored }) {
   const json = (body, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
   const summarize = (r) => ({
@@ -805,6 +860,7 @@ async function unpackHttpResponse(request, { cfg, dshHome, fallbackCwd, attachRe
     attachments: r.attachments.copied,
     workspaces: r.workspaces,
     workspaceMerge: r.workspaceMerge ?? null,
+    modelAdaptation: r.modelAdaptation ?? null,
     detail: summarizeRestore(r),
     items: r.restored.slice(0, 50).map((x) => ({ id: x.id, cwd: x.cwd, replaced: x.replaced })),
   });
@@ -824,7 +880,7 @@ async function unpackHttpResponse(request, { cfg, dshHome, fallbackCwd, attachRe
         fallbackCwd,
         createWorkspaceDirs: cfg.createWorkspaceDirs,
       });
-      if (!r.dryRun && r.restored?.length) r.warnings.push(...(await attachRestored(r)).map((n) => `合并工作区失败：${n}`));
+      await finalizeRestored(r);
       return json(summarize(r));
     }
     // 二进制上传：先落盘再还原，避免把整包留在内存里
@@ -847,7 +903,7 @@ async function unpackHttpResponse(request, { cfg, dshHome, fallbackCwd, attachRe
         fallbackCwd,
         createWorkspaceDirs: cfg.createWorkspaceDirs,
       });
-      if (!r.dryRun && r.restored?.length) r.warnings.push(...(await attachRestored(r)).map((n) => `合并工作区失败：${n}`));
+      await finalizeRestored(r);
       return json(summarize(r));
     } finally {
       fs.rmSync(work, { recursive: true, force: true });
@@ -944,6 +1000,18 @@ async function handleCommand(invocation, { dshHome, cfg, runPack, runRestore }) 
       if (!r.ok) return fail(r.error);
       const lines = [`扫描 ${r.scanned} 个会话：新挂载 ${r.attached}，已在工作区 ${r.already}，跳过 ${r.skipped}，失败 ${r.failedCount}`];
       for (const f of r.failedSample) lines.push(`  ✗ ${f.id} — ${f.error}`);
+      return ok(lines.join('\n'));
+    }
+    if (sub === 'adapt-models' || sub === 'adapt') {
+      const r = await adaptSessionModels(ctx, { dshHome, dryRun: flags.has('--dry-run') });
+      if (!r.ok) return fail(r.error);
+      const lines = [
+        `扫描 ${r.scanned} 个会话：${r.dryRun ? '可适配' : '已适配'} ${r.adapted}，保持 ${r.unchanged}，跳过 ${r.skipped}，未解决 ${r.unresolved}，失败 ${r.failed}`,
+      ];
+      if (r.environment?.defaultSelection) {
+        lines.push(`目标默认模型：${r.environment.defaultSelection.provider}/${r.environment.defaultSelection.model}`);
+      }
+      for (const w of r.warnings.slice(0, 8)) lines.push(`  ⚠ ${w}`);
       return ok(lines.join('\n'));
     }
 

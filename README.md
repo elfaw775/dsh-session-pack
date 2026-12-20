@@ -2,7 +2,7 @@
 
 DSH 插件：**把会话打包成 ZIP 方便上传，也能从 ZIP 还原会话与工作区**。
 
-斜杠命令 `/pack` + 模型工具（`pack_sessions` / `restore_sessions` / `attach_session` / `attach_all_sessions` / `unarchive_sessions`），共用同一套实现。
+斜杠命令 `/pack` + 模型工具（`pack_sessions` / `restore_sessions` / `attach_session` / `attach_all_sessions` / `adapt_session_models` / `unarchive_sessions`），共用同一套实现。
 
 ## 与内置导出的关系
 
@@ -31,6 +31,8 @@ DSH 自带单会话导出：会话头部「Download session log」菜单项和 `
 /pack restore <zip> --overwrite   覆盖已存在的会话
 /pack restore <zip> --target-root <目录>  按原 cwd 在目标根目录下拆分多个 workspace
 /pack restore <zip> --target-cwd <目录>   全部会话归到同一个 workspace（旧模式）
+/pack attach-all [<工作区路径>]            批量挂载未分组会话
+/pack adapt-models [--dry-run]            把现有会话的模型路由适配到当前宿主
 ```
 
 共用开关：`--raw`（额外放入解压后的 JSONL，约原件 4 倍体积）、`--no-media`（不含图片）。
@@ -41,7 +43,7 @@ DSH 自带单会话导出：会话头部「Download session log」菜单项和 `
 
 ```
 dsh-pack-<范围>-<时间戳>.zip
-├── index.md / index.json                 # 总索引（含 token、附件、校验和）
+├── index.md / index.json                 # 总索引（含 token、附件、校验和、会话当前 modelSelection）
 ├── workspace.json                        # 工作区快照（按打包范围过滤；老包可缺）
 ├── <工作区slug>/<session-id>/
 │   ├── transcript.md                     # 可读对话稿（思考过程、工具调用折叠）
@@ -68,6 +70,9 @@ dsh-pack-<范围>-<时间戳>.zip
 - 跨机器导入建议使用 `targetRoot`：每个原 `cwd` 的最后一段目录名会成为目标根目录下的子目录，
   例如原 `/Users/x/projects/test` → `<targetRoot>\test`，并按该目录建立 workspace。
   - 没有 cwd 的会话保持未分组。
+- 模型路由自动适配：Host 查询当前 DSH 可用的 provider/model 和目标默认模型；如果导入会话原来的
+  `deepseek-official` 等路由在本机不可用（例如没有对应 API Key），自动追加一条 `model/selection`
+  切换到目标宿主的默认模型。原路由可用时不改动会话。正在进行中的 live session 不会被改动。
   - targetRoot 下的目录名冲突时追加源路径短 hash。
   - 没有 `workspace.json` 的旧包仍按 session `cwd` 自动挂载。
 - 兼容两种包：本插件生成的（有 `index.json`）、内置 `/export` 生成的（只有
@@ -628,3 +633,48 @@ pack_diagnostics({ "sessionId": "..." })
 - 全量/单会话打包的 workspace 快照过滤与空 workspace 保留；
 - targetRoot 映射、无 cwd 保持、重复恢复的跳过/覆盖分支；
 - mock registry 下的路径匹配、标题/顺序保留、新 workspace 追加、会话追加顺序、归档/置顶只作用于新增会话。
+
+## 1.13.0 —— 导入时自动适配模型路由
+
+### 问题
+
+导入的会话可能记录着 `deepseek-official` 等 provider，而目标机器的 DSH 只有
+`deepseek-account` 登录态，没有 `DEEPSEEK_API_KEY`。以前需要用户在每条会话里手动切换模型。
+
+### 自动适配
+
+Host 在恢复会话日志后、接入侧栏前，先识别：
+
+- 当前宿主 `ctx.llm.listProviders()` + `listModels()` 实际提供的 provider/model；
+- 当前宿主 `agentDefaultModel.currentSelection()` 的默认模型；
+- 每个导入会话自己的有效模型路由（按 DSH 的 `modelSelection` 投影规则：`model/selection`
+  的 pending 优先，其次最后一条 `request/header`）。
+
+选择顺序：
+
+1. 原 provider/model 在本机可用 → 保持不动；
+2. 当前宿主默认模型可用 → 切到目标默认；
+3. 其他可用 provider 也提供原模型 ID → 保留模型 ID，换 provider；
+4. 任一可用 provider 的第一个模型；
+5. 都不可用 → 保持原路由并给出警告。
+
+通过给会话补充一条 `model/selection` 实现切换，不修改历史 `request/header`，也不修改全局
+默认模型。新会话/冷会话直接追加日志事件；空闲的 live session 走
+`Agent.model.select()` 官方 API；正在运行的 live session 跳过，避免干扰正在进行的任务。
+
+打包件中的 `index.json` / `meta.json` 为每个会话多记录一个 `modelSelection`（源会话的有效路由），
+用于诊断；**不会打包凭据或 API Key**。CLI 的独立 `restore` 没有 Host 的模型目录，因此不执行模型适配；
+在 DSH 内通过设置页、`/pack restore`、`restore_sessions` 或工具恢复时会自动执行。
+
+### 修复已有会话
+
+新增工具 `adapt_session_models({ sessionIds?, dryRun? })` 和 `/pack adapt-models [--dry-run]`：
+扫描现有会话，把本机不可用的模型路由自动切到当前宿主默认模型。不改已经可用的路由，已适配的
+会话重复执行是幂等的。
+
+### 验证
+
+- mock Host 下验证 provider/model 探测、目标默认回退、同名模型换路由、无可用模型、live/running 分支；
+- 在真实 DSH Host 下探测到 `deepseek-official` 模型列表为空、`deepseek-account` 提供
+  `deepseek-flash` / `deepseek-v4-pro`，并成功批量适配 134 个使用不可用官方路由的旧会话；
+- 适配后扫描为 0 个待适配、0 个失败、0 个未解决。

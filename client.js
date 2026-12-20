@@ -506,7 +506,7 @@ window.__ModuleLoader__.load({
           h(
             'p',
             { className: 'dsp-tab-hint' },
-            '导入由「导出会话 ZIP」或 /pack 生成的压缩包；包内的 workspace.json 会和当前工作区状态合并，已有工作区、会话归属及归档/置顶状态本机优先。',
+            '导入由「导出会话 ZIP」或 /pack 生成的压缩包；包内的 workspace.json 会和当前工作区状态合并，已有工作区、会话归属及归档/置顶状态本机优先。导入会话的模型路由在本机不可用时会自动切到当前宿主的默认可用模型。',
           ),
           h(
             'div',

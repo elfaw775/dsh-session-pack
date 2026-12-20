@@ -104,7 +104,7 @@ async function main() {
     if (r.restored.length > 10) process.stdout.write(`  … 另外 ${r.restored.length - 10} 个\n`);
     if (r.attachments.copied) process.stdout.write(`附件写入 ${r.attachments.copied} 个\n`);
     if (r.workspaceState) {
-      process.stdout.write('提示：CLI 只还原会话日志；workspace.json 合并需在 DSH 中通过插件/工具执行（本机不会直接改写 workspace.json）。\n');
+      process.stdout.write('提示：CLI 只还原会话日志；workspace.json 合并和模型路由适配需在 DSH 中通过插件/工具执行（本机不会直接改写 workspace.json 或模型选择）。\n');
     }
     for (const w of r.warnings.slice(0, 5)) process.stdout.write(`⚠️  ${w}\n`);
     if (r.note) process.stdout.write(`${r.note}\n`);

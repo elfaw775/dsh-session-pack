@@ -307,6 +307,114 @@ export function readLog(file) {
   return { records, frames, sizeBytes: buf.length, sha256: crypto.createHash('sha256').update(buf).digest('hex') };
 }
 
+/** 比较两个模型选择是否完全一致（reasoningEffort 缺省也参与比较）。 */
+function sameModelSelection(left, right) {
+  if (left === null || left === undefined) return right === null || right === undefined;
+  if (right === null || right === undefined) return false;
+  return left.provider === right.provider
+    && left.model === right.model
+    && left.reasoningEffort === right.reasoningEffort;
+}
+
+/** 把 request/header 里的 config 转成 model/selection 的数据形状。 */
+function selectionFromRequestHeader(header) {
+  const config = header?.config;
+  if (!config || typeof config.provider !== 'string' || typeof config.model !== 'string') return null;
+  const selection = { provider: config.provider, model: config.model };
+  if (header.adapterDefaults?.reasoningEffort !== true && typeof config.reasoningEffort === 'string') {
+    selection.reasoningEffort = config.reasoningEffort;
+  }
+  return selection;
+}
+
+/**
+ * 按 DSH modelSelection projection 的规则计算会话下一次请求会使用的模型路由。
+ * `model/selection` 设置 pending；后续匹配该选择的 `request/header` 会把 pending 清空，
+ * 否则 pending 继续覆盖 lastUsed。
+ *
+ * @param {object[]} records - 会话记录（首条通常是 header）
+ * @returns {{provider: string, model: string, reasoningEffort?: string}|null}
+ */
+export function effectiveModelSelection(records) {
+  let lastUsed = null;
+  let pending = null;
+  for (const record of records ?? []) {
+    if (record?.type === 'model/selection') {
+      const data = record.data;
+      if (!data || typeof data.provider !== 'string' || typeof data.model !== 'string') continue;
+      const selection = { provider: data.provider, model: data.model };
+      if (typeof data.reasoningEffort === 'string') selection.reasoningEffort = data.reasoningEffort;
+      if (!sameModelSelection(pending, selection)) pending = selection;
+    } else if (record?.type === 'request/header') {
+      const selection = selectionFromRequestHeader(record.data?.header);
+      if (!selection) continue;
+      if (sameModelSelection(pending, selection)) pending = null;
+      lastUsed = selection;
+    }
+  }
+  return pending ?? lastUsed;
+}
+
+/**
+ * 在一个冷会话日志末尾追加 model/selection 事件（用于把导入会话适配到当前宿主可用模型）。
+ * 只追加一个事件，旧事件逐行不变；第一帧仍是单行 header。
+ *
+ * @param {string} file - 会话日志路径（.jsonl.zstd 或 .jsonl）
+ * @param {{provider: string, model: string, reasoningEffort?: string}} selection
+ * @returns {{file: string, seq: number, time: number, selection: object, recordsBefore: number, recordsAfter: number, bytesBefore: number, bytesAfter: number}}
+ */
+export function appendModelSelection(file, selection) {
+  if (!selection || typeof selection.provider !== 'string' || typeof selection.model !== 'string') {
+    throw new Error('invalid model selection');
+  }
+  const data = { provider: selection.provider, model: selection.model };
+  if (typeof selection.reasoningEffort === 'string') data.reasoningEffort = selection.reasoningEffort;
+  const isZstd = file.endsWith('.zstd');
+  const original = fs.readFileSync(file);
+  const decoded = isZstd ? decompressFrames(original).text : original.toString('utf8');
+  const rawLines = decoded.split('\n');
+  const lines = rawLines.filter((line) => line.trim());
+  if (!lines.length) throw new Error(`会话日志为空：${file}`);
+  let maxSeq = -1;
+  let maxTime = 0;
+  for (const line of lines) {
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      throw new Error(`会话日志包含无法解析的记录：${file}`);
+    }
+    if (Number.isInteger(record?.seq)) maxSeq = Math.max(maxSeq, record.seq);
+    if (typeof record?.time === 'number' && Number.isFinite(record.time)) maxTime = Math.max(maxTime, record.time);
+  }
+  const event = {
+    type: 'model/selection',
+    seq: maxSeq + 1,
+    time: Math.max(Date.now(), maxTime + 1),
+    data,
+  };
+  const baseText = decoded.endsWith('\n') ? decoded : `${decoded}\n`;
+  const newText = `${baseText}${JSON.stringify(event)}\n`;
+  const encoded = isZstd ? encodeSessionLog(newText) : Buffer.from(newText, 'utf8');
+  if (isZstd) {
+    const check = checkSessionLogFraming(encoded);
+    if (!check.ok) throw new Error(`追加 model/selection 后日志格式不合法：${check.reason}`);
+  }
+  const tmp = `${file}.model-adapt-${process.pid}`;
+  fs.writeFileSync(tmp, encoded);
+  fs.renameSync(tmp, file);
+  return {
+    file,
+    seq: event.seq,
+    time: event.time,
+    selection: data,
+    recordsBefore: lines.length,
+    recordsAfter: lines.length + 1,
+    bytesBefore: original.length,
+    bytesAfter: encoded.length,
+  };
+}
+
 export function discoverSessions(dshHome) {
   const root = path.join(resolveDshHome(dshHome), 'sessions');
   const out = [];
@@ -509,6 +617,7 @@ export function pack(options) {
       const { records, frames, sizeBytes, sha256 } = readLog(s.file);
       if (!records.length) continue;
       const meta = analyze(records);
+      const modelSelection = effectiveModelSelection(records);
       const id = s.id;
       const dir = path.join(staging, s.slug, id);
       fs.mkdirSync(dir, { recursive: true });
@@ -533,6 +642,7 @@ export function pack(options) {
         title: meta.title,
         createdAt: meta.createdAt,
         lastActivity: meta.lastActivity,
+        modelSelection,
         models: meta.models,
         turns: meta.turns,
         tokens: meta.tokens,
