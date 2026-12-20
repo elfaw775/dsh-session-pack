@@ -2,7 +2,7 @@
 
 DSH 插件：**把会话打包成 ZIP 方便上传，也能从 ZIP 还原会话与工作区**。
 
-斜杠命令 `/pack` + 两个模型工具（`pack_sessions` / `restore_sessions`），共用同一套实现。
+斜杠命令 `/pack` + 模型工具（`pack_sessions` / `restore_sessions` / `attach_session` / `attach_all_sessions` / `unarchive_sessions`），共用同一套实现。
 
 ## 与内置导出的关系
 
@@ -29,6 +29,8 @@ DSH 自带单会话导出：会话头部「Download session log」菜单项和 `
 /pack restore <zip>       从压缩包还原
 /pack restore <zip> --dry-run     只看会写什么
 /pack restore <zip> --overwrite   覆盖已存在的会话
+/pack restore <zip> --target-root <目录>  按原 cwd 在目标根目录下拆分多个 workspace
+/pack restore <zip> --target-cwd <目录>   全部会话归到同一个 workspace（旧模式）
 ```
 
 共用开关：`--raw`（额外放入解压后的 JSONL，约原件 4 倍体积）、`--no-media`（不含图片）。
@@ -40,6 +42,7 @@ DSH 自带单会话导出：会话头部「Download session log」菜单项和 `
 ```
 dsh-pack-<范围>-<时间戳>.zip
 ├── index.md / index.json                 # 总索引（含 token、附件、校验和）
+├── workspace.json                        # 工作区快照（按打包范围过滤；老包可缺）
 ├── <工作区slug>/<session-id>/
 │   ├── transcript.md                     # 可读对话稿（思考过程、工具调用折叠）
 │   ├── session.v4.jsonl.zstd             # 原始日志，逐字节无损
@@ -58,8 +61,15 @@ dsh-pack-<范围>-<时间戳>.zip
   已用真实会话做过字节级往返验证（sha256 一致）。
 - 附件按 sha256 回填到 `attachments/v1/objects/<前2位>/<hash>`，写入前逐个校验摘要。
 - 已存在的会话默认**跳过**，加 `--overwrite` 才覆盖（不要在会话仍打开时覆盖它）。
-- 工作区目录缺失时默认创建（`createWorkspaceDirs`）。DSH 下次启动会按会话的 `cwd`
-  自动把它们归组到对应工作区——不需要改 `storages/workspace.json`。
+- 包内含 `workspace.json` 时，DSH Host 通过官方 `workspaceRegistry` API 把它合并进当前工作区：
+  - 已有同路径 workspace 保留本机标题和顺序；缺失的 workspace 按需创建。
+  - 已有会话的归属 / 归档 / 置顶状态本机优先；包内状态只应用到本次新增的会话。
+  - 合并只增不删，不修改无关 workspace，不删除会话。
+- 跨机器导入建议使用 `targetRoot`：每个原 `cwd` 的最后一段目录名会成为目标根目录下的子目录，
+  例如原 `/Users/x/projects/test` → `<targetRoot>\test`，并按该目录建立 workspace。
+  - 没有 cwd 的会话保持未分组。
+  - targetRoot 下的目录名冲突时追加源路径短 hash。
+  - 没有 `workspace.json` 的旧包仍按 session `cwd` 自动挂载。
 - 兼容两种包：本插件生成的（有 `index.json`）、内置 `/export` 生成的（只有
   `session.vN.jsonl`，会重新压成 zstd）。
 
@@ -106,7 +116,8 @@ dsh-pack-<范围>-<时间戳>.zip
 - 暂不支持 ZIP64（单条 ≥ 4 GiB 或条目 > 65535）、加密、分卷，遇到会明确报错。
 - 正在运行的会话是边写边追加的：读取时会容忍末尾半帧，但**最后几条事件可能不在包里**；
   需要严格完整时先等这一轮结束再打包。
-- 还原只回写会话日志与附件，不动 `storages/`、`settings`、凭据；不认识的包内文件会忽略。
+- 还原只回写会话日志与附件；工作区状态通过 DSH 官方 `workspaceRegistry` API 合并，不直接改写
+  `workspace.json`，也不动 `settings`、凭据；不认识的包内文件会忽略。
 - 打包是只读操作，不会修改任何会话数据。
 
 ## 命令行自测（不经过 DSH）
@@ -558,3 +569,62 @@ ZIP 导入的 Codex 线程 cwd 都落在该目录。
 
 Windows 上的补救步骤：升级到 1.11.0 → **重启 DSH 桌面端** → 执行
 `/pack attach-all D:\你的目录\DSH` → 刷新页面。
+
+## 1.12.0 —— workspace.json 快照、目标根目录与工作区合并
+
+### 打包带上 workspace 状态
+
+- ZIP 根目录新增 `workspace.json`，包含 DSH workspace registry 的 `unit / global / tables`。
+- `all` 范围保留所有 workspace（包括空 workspace）；`session` / `workspace` 范围只保留包含所选
+  会话的 workspace，并把 `sessionIds`、`archivedSessionIds`、`pinnedSessionIds` 过滤到实际打进包的会话。
+- 不复制 `pendingMutation` 这类瞬时状态。旧包没有该文件时完全沿用旧行为。
+- `pack_sessions` 的返回值增加 `workspaceSnapshot` / `workspaceCount`；设置页的导入提示也已更新。
+
+### targetRoot：按原 workspace 拆分恢复
+
+设置页、`restore_sessions`、`/pack restore` 与 CLI 都新增 `targetRoot`：
+
+```text
+targetRoot = D:\work\imported
+/src/projects/sidebar     → D:\work\imported\sidebar
+/src/projects/lc/test     → D:\work\imported\test
+```
+
+- 映射取原 cwd/workspace 路径的最后一段目录名；同一批次内大小写不敏感重名时，为冲突项追加源路径短 hash。
+- 每个会话的 header `cwd` 会改写为新目录，日志移动到对应的 `projectKey(newCwd)` 目录。
+- 无 cwd 的会话不改写、不建立 workspace，保持未分组。
+- 目标根目录下的 workspace 通过 `workspaceRegistry.create()` 创建；已有同路径 workspace 复用。
+- CLI 的独立 `restore` 没有 DSH Host，仍只写会话日志；workspace.json 合并需在 DSH 的插件/工具中执行。
+
+### 恢复时合并，而不是覆盖 workspace.json
+
+- Host 读取包内 `workspace.json` 后，按映射后的 workspace 路径查找本机记录；不按包里的 UUID 直接覆盖。
+- 已有 workspace：保留本机标题、位置和已有成员。
+- 缺失 workspace：按包内 `title` 创建（无标题时使用目录名）；新 workspace 追加到本机顺序末尾。
+- 新会话：按包内成员关系挂载，并按包内状态恢复归档/置顶。
+- 本机已有的会话：归属、归档、置顶全部本机优先；只有本次 `overwrite` 且 cwd 被改写的会话才重新对账成员关系。
+- 包内有快照时，不在任何源 workspace 的新会话不会因为 cwd 被自动挂回去；没有快照的旧包继续按 cwd 自动挂载。
+- 不删除本机 workspace、不删除成员、不修改 `defaultWorkspaceId`。
+- 设置页增加「按原 workspace 拆分到目标根目录」选项，与旧的「导入到单个本机工作区」互斥。
+
+### 批量取消归档
+
+新增模型工具 `unarchive_sessions({ sessionIds, dryRun? })`，通过官方
+`workspaceRegistry.unarchiveSession()` 批量恢复归档状态；不存在的归档 ID 会被跳过。
+这是独立的显式操作，普通导入/恢复不会默认取消本机已有会话的归档。
+
+另外 `/pack attach-all` / `attach_all_sessions` 现在支持不传工作区路径：省略路径时按每个
+会话的 `cwd` 扫描全部未挂载会话（`cwd` 为空或无匹配的会话会被跳过）。
+`pack_diagnostics` 也支持传 `sessionId`，对比 live Session header、持久化 header 和工作区成员：
+
+```text
+pack_diagnostics({ "sessionId": "..." })
+```
+
+### 测试
+
+已用假 DSH home 验证：
+
+- 全量/单会话打包的 workspace 快照过滤与空 workspace 保留；
+- targetRoot 映射、无 cwd 保持、重复恢复的跳过/覆盖分支；
+- mock registry 下的路径匹配、标题/顺序保留、新 workspace 追加、会话追加顺序、归档/置顶只作用于新增会话。

@@ -21,6 +21,7 @@ import { spawn } from 'node:child_process';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { pack, restore, listZips, listRestorable, discoverSessions, readLog, projectKey, fmtBytes, repairSessionLogs, defaultWorkspacePath } from './engine.js';
+import { samePath, ensureWorkspaceAtPath, mergeRestoredWorkspaceState } from './workspace-merge.js';
 
 /** Cordis 插件名。 */
 export const name = 'session-pack';
@@ -121,6 +122,11 @@ function summarizeRestore(r) {
     lines.push(`附件：写入 ${r.attachments.copied} 个，已存在 ${r.attachments.skipped} 个${r.attachments.mismatched ? `，校验失败 ${r.attachments.mismatched} 个` : ''}`);
   }
   if (r.workspaces.length) lines.push(`工作区：${r.workspaces.join(', ')}`);
+  if (r.workspaceMerge) {
+    lines.push(
+      `工作区合并：${r.workspaceMerge.mode}，新增成员 ${r.workspaceMerge.attachedSessions}，恢复归档 ${r.workspaceMerge.archivedSessions}，恢复置顶 ${r.workspaceMerge.pinnedSessions}`,
+    );
+  }
   for (const w of r.warnings.slice(0, 4)) lines.push(`⚠️ ${w}`);
   if (r.note) lines.push(r.note);
   return lines.join('\n');
@@ -141,14 +147,6 @@ function resolveWorkspaceRegistry(ctx) {
     }
   }
   return null;
-}
-
-/** Windows 路径大小写不敏感，统一比较。 */
-function samePath(a, b) {
-  if (!a || !b) return false;
-  const na = path.resolve(a);
-  const nb = path.resolve(b);
-  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
 }
 
 /**
@@ -186,11 +184,9 @@ async function attachSessionToWorkspace(ctx, sessionId, dshHome) {
   if (!target && cwd) {
     // 目标工作区不存在：建目录并用官方 API 新建一个工作区（导入批量会话时不用先手工建工作区）
     try {
-      fs.mkdirSync(cwd, { recursive: true });
-      if (typeof registry.create === 'function') {
-        target = await registry.create(cwd, path.basename(cwd));
-        createdWorkspace = true;
-      }
+      const ensured = await ensureWorkspaceAtPath(registry, cwd, path.basename(cwd), { createDirs: true });
+      target = ensured.workspace;
+      createdWorkspace = ensured.created;
     } catch (error) {
       return { ok: false, error: `创建工作区失败（${cwd}）：${error instanceof Error ? error.message : String(error)}` };
     }
@@ -248,6 +244,51 @@ async function attachAllSessions(ctx, dshHome, options = {}) {
 }
 
 /**
+ * 用 DSH 官方 workspaceRegistry.unarchiveSession() 批量取消归档。
+ * 只处理明确列出的 session ID；不在归档集合里的 ID 会被跳过。
+ * @param ctx - Host 上下文
+ * @param {string[]} sessionIds - 要取消归档的会话 ID
+ * @param {{dryRun?: boolean}} [options]
+ */
+async function unarchiveSessions(ctx, sessionIds, options = {}) {
+  const registry = resolveWorkspaceRegistry(ctx);
+  if (!registry) return { ok: false, error: '当前部署没有工作区注册表（workspaceRegistry）' };
+  const ids = [...new Set((Array.isArray(sessionIds) ? sessionIds : []).map((id) => String(id)).filter(Boolean))];
+  const archived = new Set(registry.archivedSessionIds ?? []);
+  const targets = ids.filter((id) => archived.has(id));
+  if (options.dryRun === true) {
+    return {
+      ok: true,
+      dryRun: true,
+      requested: ids.length,
+      unarchived: targets.length,
+      skipped: ids.length - targets.length,
+      failedCount: 0,
+      sessionIds: targets,
+    };
+  }
+  let unarchived = 0;
+  const failed = [];
+  for (const id of targets) {
+    try {
+      await registry.unarchiveSession(id);
+      unarchived++;
+    } catch (error) {
+      failed.push({ id, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return {
+    ok: true,
+    dryRun: false,
+    requested: ids.length,
+    unarchived,
+    skipped: ids.length - targets.length,
+    failedCount: failed.length,
+    failedSample: failed.slice(0, 10),
+  };
+}
+
+/**
  * 猜一个"本机可写的工作区"作为导入默认值：优先 DSH 自己的默认工作区，
  * 其次用户主目录。仅用于界面预填，不会被自动套用。
  * @param {string} dshHome
@@ -298,19 +339,12 @@ export function apply(ctx, config = {}) {
   const fallbackCwd = () => (cfg.defaultWorkspace && cfg.defaultWorkspace.trim() ? cfg.defaultWorkspace.trim() : defaultWorkspacePath(dshHome));
   const active = new Set();
 
-  /** 还原完成后，尽力把会话挂进对应工作区（官方 API；失败不影响还原结果）。 */
-  const attachRestored = async (report) => {
-    const notes = [];
-    for (const item of report.restored ?? []) {
-      try {
-        const attached = await attachSessionToWorkspace(ctx, item.id, dshHome);
-        if (!attached.ok && attached.error) notes.push(`${item.id}: ${attached.error}`);
-      } catch (error) {
-        notes.push(`${item.id}: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-    return notes;
-  };
+  /** 还原后合并工作区状态（具体实现在 workspace-merge.js，便于测试）。 */
+  const attachRestored = async (report) => mergeRestoredWorkspaceState(report, {
+    registry: resolveWorkspaceRegistry(ctx),
+    attachLegacy: (sessionId) => attachSessionToWorkspace(ctx, sessionId, dshHome),
+    createWorkspaceDirs: cfg.createWorkspaceDirs,
+  });
 
   const track = (promise) => {
     active.add(promise);
@@ -336,11 +370,20 @@ export function apply(ctx, config = {}) {
     return r;
   }
 
-  async function runRestore({ zipPath, overwrite, dryRun }) {
-    const report = await restore({ zipPath, dshHome, overwrite, dryRun, createWorkspaceDirs: cfg.createWorkspaceDirs, fallbackCwd: fallbackCwd() });
+  async function runRestore({ zipPath, overwrite, dryRun, targetCwd, targetRoot }) {
+    const report = await restore({
+      zipPath,
+      dshHome,
+      overwrite,
+      dryRun,
+      targetCwd,
+      targetRoot,
+      createWorkspaceDirs: cfg.createWorkspaceDirs,
+      fallbackCwd: fallbackCwd(),
+    });
     if (!dryRun && report.restored?.length) {
       const notes = await attachRestored(report);
-      if (notes.length) report.warnings.push(...notes.map((n) => `挂载工作区失败：${n}`));
+      if (notes.length) report.warnings.push(...notes.map((n) => `合并工作区失败：${n}`));
     }
     return report;
   }
@@ -350,8 +393,8 @@ export function apply(ctx, config = {}) {
     () =>
       ctx.commands.register({
         name: 'pack',
-        description: '打包会话为 ZIP（方便上传），或从 ZIP 还原会话',
-        input: { hint: '[all|workspace|<会话id>|list|peek <zip>|restore <zip>]' },
+        description: '打包会话为 ZIP（含 workspace.json 快照），或从 ZIP 还原会话并合并工作区状态',
+        input: { hint: '[all|workspace|attach-all [<工作区路径>]|<会话id>|list|peek <zip>|restore <zip> [--target-root <目录>] [--overwrite]]' },
         handler: (invocation) => track(handleCommand(invocation, { dshHome, cfg, runPack, runRestore })),
       }),
     'session-pack: command',
@@ -362,7 +405,7 @@ export function apply(ctx, config = {}) {
     defineTool({
       name: 'pack_sessions',
       description:
-        'Package DSH session logs into one ZIP for upload. The archive contains, per session, a readable transcript.md, the lossless original session.v4.jsonl.zstd, meta.json, plus referenced images under media/, and index.md/index.json at the root. Use scope "session" with a sessionId prefix, "workspace" for the current workspace, or "all" for every session.',
+        'Package DSH session logs into one ZIP for upload. The archive contains, per session, a readable transcript.md, the lossless original session.v4.jsonl.zstd, meta.json, plus referenced images under media/, index.md/index.json, and a filtered workspace.json workspace-state snapshot at the root. Use scope "session" with a sessionId prefix, "workspace" for the current workspace, or "all" for every session.',
       parameters: {
         scope: { type: 'string', enum: ['session', 'workspace', 'all'], required: true, description: 'What to package.' },
         sessionId: { type: 'string', description: 'Session id or unique id prefix; required for scope=session.' },
@@ -383,9 +426,11 @@ export function apply(ctx, config = {}) {
             mediaCopied: { type: 'number' },
             sourceBytes: { type: 'number' },
             titles: { type: 'array', items: { type: 'string' } },
+            workspaceSnapshot: { type: 'boolean' },
+            workspaceCount: { type: 'number' },
           },
         },
-        render: (_args, value) => [{ type: 'text', text: `打包完成：${value.sessions} 个会话 → ${value.zipPath}（${value.bytes} bytes）` }],
+        render: (_args, value) => [{ type: 'text', text: `打包完成：${value.sessions} 个会话${value.workspaceSnapshot ? `、${value.workspaceCount} 个 workspace` : ''} → ${value.zipPath}（${value.bytes} bytes）` }],
       },
       execute: async (args) => {
         const scope = args.scope;
@@ -410,6 +455,8 @@ export function apply(ctx, config = {}) {
           mediaCopied: r.mediaCopied,
           sourceBytes: r.sourceBytes,
           titles: (r.titles ?? []).slice(0, 20),
+          workspaceSnapshot: r.workspaceSnapshot === true,
+          workspaceCount: r.workspaceCount ?? 0,
         };
       },
     }),
@@ -450,32 +497,85 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(
     defineTool({
-      name: 'pack_diagnostics',
+      name: 'unarchive_sessions',
       description:
-        'Report whether the session-pack plugin registered its browser routes and where it writes files: plugin version, DSH home, output directory, whether the connection service was found, whether /api/session.pack and /api/session.unpack are registered, and the session count. Use it to diagnose a GUI button that does nothing.',
-      parameters: {},
+        'Remove sessions from the DSH workspace archive set through the official workspaceRegistry.unarchiveSession() API. Pass explicit session IDs; this is intended for recovering sessions archived by an earlier import. IDs that are not currently archived are skipped. This does not attach sessions to workspaces.',
+      parameters: {
+        sessionIds: { type: 'array', items: { type: 'string' }, required: true, description: 'Explicit session IDs to unarchive.' },
+        dryRun: { type: 'boolean', description: 'Report which IDs would be unarchived without writing.' },
+      },
       output: {
         schema: { type: 'object', additionalProperties: true },
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
       },
-      execute: async () => ({
-        version: PLUGIN_VERSION,
-        dshHome,
-        outDir: cfg.outDir,
-        connection: diagnostics.route.connection ? 'available' : 'missing',
-        injectRan: diagnostics.route.injected,
-        routes: {
-          [PACK_ROUTE]: diagnostics.route.registered,
-          [UNPACK_ROUTE]: diagnostics.route.registered,
-          [PACK_ALL_ROUTE]: diagnostics.route.registered,
-          [INFO_ROUTE]: diagnostics.route.registered,
-        },
-        routeError: diagnostics.route.error,
-        clientBundle: fs.existsSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'client.js')),
-        sessions: discoverSessions(dshHome).length,
-        zstdCompress: typeof zlib.zstdCompressSync === 'function' ? 'native' : 'raw-block-fallback',
-        platform: process.platform,
-      }),
+      execute: async (args) => unarchiveSessions(ctx, args.sessionIds, { dryRun: args.dryRun === true }),
+    }),
+  );
+
+  ctx.tools.register(
+    defineTool({
+      name: 'pack_diagnostics',
+      description:
+        'Report whether the session-pack plugin registered its browser routes and where it writes files: plugin version, DSH home, output directory, whether the connection service was found, whether /api/session.pack and /api/session.unpack are registered, and the session count. Optionally pass sessionId to compare the live Session header, the persisted Session header, and the workspace registry cache. Use it to diagnose a GUI button that does nothing or a session that cannot be attached after its log was edited.',
+      parameters: {
+        sessionId: { type: 'string', description: 'Optional session id to probe live, persisted, and workspace-cached headers.' },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+      },
+      execute: async (args) => {
+        const result = {
+          version: PLUGIN_VERSION,
+          dshHome,
+          outDir: cfg.outDir,
+          connection: diagnostics.route.connection ? 'available' : 'missing',
+          injectRan: diagnostics.route.injected,
+          routes: {
+            [PACK_ROUTE]: diagnostics.route.registered,
+            [UNPACK_ROUTE]: diagnostics.route.registered,
+            [PACK_ALL_ROUTE]: diagnostics.route.registered,
+            [INFO_ROUTE]: diagnostics.route.registered,
+          },
+          routeError: diagnostics.route.error,
+          clientBundle: fs.existsSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'client.js')),
+          sessions: discoverSessions(dshHome).length,
+          zstdCompress: typeof zlib.zstdCompressSync === 'function' ? 'native' : 'raw-block-fallback',
+          platform: process.platform,
+        };
+        if (args.sessionId) {
+          const id = String(args.sessionId);
+          try {
+            const sessions = ctx.get('sessions');
+            const live = sessions?.get?.(id);
+            const persistence = ctx.get('sessionPersistence');
+            let stored = null;
+            if (persistence?.list) {
+              const snapshots = await persistence.list();
+              stored = snapshots.find((item) => item?.header?.id === id || item?.id === id) ?? null;
+            }
+            const registry = resolveWorkspaceRegistry(ctx);
+            result.sessionProbe = {
+              id,
+              live: Boolean(live),
+              liveHeader: live?.header ?? null,
+              persistedFound: Boolean(stored),
+              persistedHeader: stored?.header ?? null,
+              persistedLocation: stored?.location ?? null,
+              persistedFormatStatus: stored?.formatStatus ?? null,
+              workspaceMemberships: registry
+                ? registry
+                    .list()
+                    .filter((workspace) => (workspace.sessionIds ?? []).includes(id))
+                    .map((workspace) => ({ id: workspace.id, path: workspace.path, title: workspace.title }))
+                : null,
+            };
+          } catch (error) {
+            result.sessionProbe = { id, error: error instanceof Error ? error.message : String(error) };
+          }
+        }
+        return result;
+      },
     }),
   );
 
@@ -483,11 +583,12 @@ export function apply(ctx, config = {}) {
     defineTool({
       name: 'restore_sessions',
       description:
-        'Restore DSH sessions from a ZIP produced by pack_sessions (or by the built-in /export). Writes session logs back into $DSH_HOME/sessions with DSH\'s own path derivation, restores referenced images into the attachment store, and reports conflicts. Existing sessions are skipped unless overwrite is true.',
+        'Restore DSH sessions from a ZIP produced by pack_sessions (or by the built-in /export). Writes session logs back into $DSH_HOME/sessions with DSH\'s own path derivation, restores referenced images into the attachment store, and reports conflicts. Existing sessions are skipped unless overwrite is true. If the ZIP contains workspace.json, the packaged workspace membership is merged into the current DSH workspace registry; existing local session state wins. Pass targetRoot to recreate each original workspace under that root directory.',
       parameters: {
         zipPath: { type: 'string', required: true, description: 'Absolute path to the ZIP.' },
         overwrite: { type: 'boolean', description: 'Replace sessions that already exist locally.' },
         dryRun: { type: 'boolean', description: 'Report what would happen without writing.' },
+        targetRoot: { type: 'string', description: 'Optional target root directory. Each original session/workspace cwd is mapped to targetRoot/<last cwd segment> and restored as a separate workspace.' },
       },
       output: {
         schema: {
@@ -505,7 +606,7 @@ export function apply(ctx, config = {}) {
         render: (_args, value) => [{ type: 'text', text: value.details }],
       },
       execute: async (args) => {
-        const r = await runRestore({ zipPath: args.zipPath, overwrite: args.overwrite, dryRun: args.dryRun });
+        const r = await runRestore({ zipPath: args.zipPath, overwrite: args.overwrite, dryRun: args.dryRun, targetRoot: args.targetRoot });
         return {
           restored: r.restored.length,
           skipped: r.skipped.length,
@@ -677,6 +778,8 @@ async function packAllResponse(request, { cfg, dshHome }) {
       records: result.records,
       bytes: result.bytes,
       mediaCopied: result.mediaCopied,
+      workspaceSnapshot: result.workspaceSnapshot === true,
+      workspaceCount: result.workspaceCount ?? 0,
       durationMs: Date.now() - startedAt,
     });
   } catch (error) {
@@ -701,6 +804,7 @@ async function unpackHttpResponse(request, { cfg, dshHome, fallbackCwd, attachRe
     failed: r.failed.length,
     attachments: r.attachments.copied,
     workspaces: r.workspaces,
+    workspaceMerge: r.workspaceMerge ?? null,
     detail: summarizeRestore(r),
     items: r.restored.slice(0, 50).map((x) => ({ id: x.id, cwd: x.cwd, replaced: x.replaced })),
   });
@@ -716,10 +820,11 @@ async function unpackHttpResponse(request, { cfg, dshHome, fallbackCwd, attachRe
         overwrite: body.overwrite === true,
         dryRun: body.dryRun === true,
         targetCwd: typeof body.targetCwd === 'string' && body.targetCwd.trim() ? body.targetCwd.trim() : undefined,
+        targetRoot: typeof body.targetRoot === 'string' && body.targetRoot.trim() ? body.targetRoot.trim() : undefined,
         fallbackCwd,
         createWorkspaceDirs: cfg.createWorkspaceDirs,
       });
-      if (!r.dryRun && r.restored?.length) r.warnings.push(...(await attachRestored(r)).map((n) => `挂载工作区失败：${n}`));
+      if (!r.dryRun && r.restored?.length) r.warnings.push(...(await attachRestored(r)).map((n) => `合并工作区失败：${n}`));
       return json(summarize(r));
     }
     // 二进制上传：先落盘再还原，避免把整包留在内存里
@@ -730,6 +835,7 @@ async function unpackHttpResponse(request, { cfg, dshHome, fallbackCwd, attachRe
     const uploadParams = new URL(request.url).searchParams;
     const overwrite = uploadParams.get('overwrite') === '1';
     const uploadTargetCwd = uploadParams.get('targetCwd') ?? undefined;
+    const uploadTargetRoot = uploadParams.get('targetRoot') ?? undefined;
     try {
       fs.writeFileSync(file, bytes);
       const r = await restore({
@@ -737,10 +843,11 @@ async function unpackHttpResponse(request, { cfg, dshHome, fallbackCwd, attachRe
         dshHome,
         overwrite,
         targetCwd: uploadTargetCwd,
+        targetRoot: uploadTargetRoot,
         fallbackCwd,
         createWorkspaceDirs: cfg.createWorkspaceDirs,
       });
-      if (!r.dryRun && r.restored?.length) r.warnings.push(...(await attachRestored(r)).map((n) => `挂载工作区失败：${n}`));
+      if (!r.dryRun && r.restored?.length) r.warnings.push(...(await attachRestored(r)).map((n) => `合并工作区失败：${n}`));
       return json(summarize(r));
     } finally {
       fs.rmSync(work, { recursive: true, force: true });
@@ -809,16 +916,31 @@ function matchSessions(dshHome, needle) {
 
 async function handleCommand(invocation, { dshHome, cfg, runPack, runRestore }) {
   const raw = typeof invocation?.rawInput === 'string' ? invocation.rawInput : '';
-  const args = raw.trim().split(/\s+/).filter(Boolean);
-  const flags = new Set(args.filter((a) => a.startsWith('--')));
-  const words = args.filter((a) => !a.startsWith('--'));
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  const flags = new Set();
+  const words = [];
+  const optionValues = new Map();
+  const valueOptions = new Set(['--target-root', '--target-cwd']);
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (valueOptions.has(token)) {
+      if (i + 1 < tokens.length) optionValues.set(token, tokens[++i]);
+      continue;
+    }
+    const eq = token.indexOf('=');
+    if (eq > 0 && valueOptions.has(token.slice(0, eq))) {
+      optionValues.set(token.slice(0, eq), token.slice(eq + 1));
+      continue;
+    }
+    if (token.startsWith('--')) flags.add(token);
+    else words.push(token);
+  }
   const sub = (words[0] ?? '').toLowerCase();
 
   try {
     if (sub === 'attach-all' || sub === 'adopt') {
       const target = words[1];
-      if (!target) return fail('用法：/pack attach-all <工作区路径>  —— 把 cwd 等于该路径的会话全部挂进工作区（工作区不存在则新建）');
-      const r = await attachAllSessions(ctx, dshHome, { cwd: target });
+      const r = await attachAllSessions(ctx, dshHome, target ? { cwd: target } : {});
       if (!r.ok) return fail(r.error);
       const lines = [`扫描 ${r.scanned} 个会话：新挂载 ${r.attached}，已在工作区 ${r.already}，跳过 ${r.skipped}，失败 ${r.failedCount}`];
       for (const f of r.failedSample) lines.push(`  ✗ ${f.id} — ${f.error}`);
@@ -897,8 +1019,14 @@ async function handleCommand(invocation, { dshHome, cfg, runPack, runRestore }) 
 
     if (sub === 'restore' || sub === 'unpack' || sub === 'import') {
       const target = words[1];
-      if (!target) return fail('用法：/pack restore <压缩包路径> [--overwrite] [--dry-run]');
-      const r = await runRestore({ zipPath: target, overwrite: flags.has('--overwrite'), dryRun: flags.has('--dry-run') });
+      if (!target) return fail('用法：/pack restore <压缩包路径> [--overwrite] [--dry-run] [--target-root <目录>] [--target-cwd <目录>]');
+      const r = await runRestore({
+        zipPath: target,
+        overwrite: flags.has('--overwrite'),
+        dryRun: flags.has('--dry-run'),
+        targetCwd: optionValues.get('--target-cwd'),
+        targetRoot: optionValues.get('--target-root'),
+      });
       return r.failed.length && !r.restored.length ? fail(summarizeRestore(r)) : ok(summarizeRestore(r));
     }
 

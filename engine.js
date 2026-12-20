@@ -9,7 +9,7 @@ import os from 'node:os';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { zipDirectoryToFile, unzipToDirectory } from './zip.js';
+import { zipDirectoryToFile, unzipToDirectory, ZipReader } from './zip.js';
 import { zstdStore } from './zstd-store.js';
 
 export const ENGINE_VERSION = '1.0.0';
@@ -38,6 +38,191 @@ export function resolveDshHome(explicit) {
   if (explicit) return path.resolve(explicit);
   if (process.env.DSH_HOME) return path.resolve(process.env.DSH_HOME);
   return path.join(os.homedir(), '.dsh');
+}
+
+/** DSH workspace registry 当前支持导入的存储版本。 */
+const WORKSPACE_SNAPSHOT_VERSION = 2;
+
+/** DSH workspace.json 的路径。 */
+function workspaceStatePath(dshHome) {
+  return path.join(resolveDshHome(dshHome), 'storages', 'workspace.json');
+}
+
+/**
+ * 读取 DSH workspace.json；缺文件或损坏时返回错误而不抛异常，方便打包/恢复降级。
+ * @param {string} [dshHome]
+ * @returns {{state: object|null, error?: string}}
+ */
+function loadWorkspaceState(dshHome) {
+  const file = workspaceStatePath(dshHome);
+  if (!fs.existsSync(file)) return { state: null };
+  try {
+    const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!state || typeof state !== 'object') throw new Error('根节点不是对象');
+    return { state };
+  } catch (error) {
+    return { state: null, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** workspace.json 是否符合当前 DSH domain 存储形状。 */
+function isWorkspaceStateShape(state) {
+  return Boolean(
+    state
+    && typeof state === 'object'
+    && state.global
+    && typeof state.global === 'object'
+    && state.tables
+    && state.tables.workspaces
+    && typeof state.tables.workspaces === 'object',
+  );
+}
+
+/**
+ * 生成放进打包 ZIP 的 workspace.json 快照。
+ *
+ * - `includeEmpty=true`（全量打包）：保留所有 workspace 记录，包括空工作区。
+ * - 否则只保留包含已打包会话的 workspace。
+ * - workspace 成员、归档、置顶集合都过滤到已打包的会话 ID，避免把无关会话带过去。
+ * - 不复制 `pendingMutation` 这类瞬时状态。
+ *
+ * @param {object} state - 原始 workspace.json 内容
+ * @param {Iterable<string>} sessionIds - 实际打进 ZIP 的会话 ID
+ * @param {boolean} includeEmpty - 是否保留空 workspace
+ * @returns {object|null}
+ */
+export function buildWorkspaceSnapshot(state, sessionIds, includeEmpty) {
+  if (!isWorkspaceStateShape(state)) return null;
+  if (state.unit && state.unit.name !== undefined && state.unit.name !== 'workspace') return null;
+  if (state.unit && state.unit.version !== undefined && Number(state.unit.version) !== WORKSPACE_SNAPSHOT_VERSION) return null;
+  const packed = sessionIds instanceof Set ? sessionIds : new Set(sessionIds ?? []);
+  const source = state.tables.workspaces;
+  const ordered = Array.isArray(state.global.workspaceIds) ? state.global.workspaceIds : Object.keys(source);
+  const workspaces = {};
+  const workspaceIds = [];
+  for (const id of ordered) {
+    const record = source[id];
+    if (!record || typeof record !== 'object' || typeof record.path !== 'string') continue;
+    const ids = (Array.isArray(record.sessionIds) ? record.sessionIds : []).filter((sid) => packed.has(sid));
+    if (!includeEmpty && ids.length === 0) continue;
+    workspaces[id] = { ...record, sessionIds: ids };
+    workspaceIds.push(id);
+  }
+  const global = {
+    ...state.global,
+    workspaceIds,
+    archivedSessionIds: (Array.isArray(state.global.archivedSessionIds) ? state.global.archivedSessionIds : []).filter((sid) => packed.has(sid)),
+    pinnedSessionIds: (Array.isArray(state.global.pinnedSessionIds) ? state.global.pinnedSessionIds : []).filter((sid) => packed.has(sid)),
+  };
+  delete global.pendingMutation;
+  if (global.defaultWorkspaceId && !workspaces[global.defaultWorkspaceId]) delete global.defaultWorkspaceId;
+  return {
+    unit: state.unit,
+    global,
+    tables: { workspaces },
+  };
+}
+
+/** 从 POSIX 或 Windows 风格的源路径里取最后一段目录名。 */
+export function sourceWorkspaceName(value) {
+  let raw = String(value ?? '').trim();
+  if (!raw) return '';
+  raw = raw.replace(/[\\/]+$/, '');
+  const parts = raw.split(/[\\/]+/).filter(Boolean);
+  if (!parts.length) return '';
+  const name = parts[parts.length - 1];
+  // Windows 盘符根（C:）没有最后一段目录名，给一个明确且合法的兜底名。
+  return /^[A-Za-z]:$/.test(name) ? `${name[0]}-root` : name;
+}
+
+/** 把任意 workspace 名转换成当前目标根目录下可用的目录名（兼顾 Windows 规则）。 */
+export function sanitizeWorkspaceDirName(value) {
+  let name = String(value ?? '').normalize('NFC');
+  name = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
+  name = name.replace(/[. ]+$/g, '');
+  if (!name || name === '.' || name === '..') name = '_workspace';
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(name)) name = `_${name}`;
+  return name;
+}
+
+/**
+ * 为 targetRoot 模式规划源路径 → 本地子目录映射。
+ *
+ * 默认使用源路径最后一段目录名。不同源路径产生同名（含 Windows 大小写不敏感冲突）时，
+ * 给冲突的源路径追加源路径 short hash，保证映射稳定且唯一。当前会话包的所有名字都唯一，
+ * 因此实际目录名就是 sidebar / test / 实践 等原目录名。
+ *
+ * @param {string} targetRoot - 本地目标根目录
+ * @param {Iterable<string>} sourcePaths - 原始 cwd / workspace 路径
+ * @returns {{targetRoot: string, paths: Map<string, string>, collisionGroups: Array<{name: string, sources: string[]}>}}
+ */
+export function planTargetRootPaths(targetRoot, sourcePaths) {
+  const root = path.resolve(targetRoot);
+  const seen = new Set();
+  const entries = [];
+  for (const value of sourcePaths ?? []) {
+    if (typeof value !== 'string' || !value.trim() || seen.has(value)) continue;
+    seen.add(value);
+    const base = sanitizeWorkspaceDirName(sourceWorkspaceName(value));
+    entries.push({ source: value, base });
+  }
+  const groups = new Map();
+  for (const entry of entries) {
+    const key = entry.base.toLowerCase();
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(entry);
+  }
+  const collisionGroups = [];
+  const used = new Set();
+  const paths = new Map();
+  for (const entry of entries) {
+    const group = groups.get(entry.base.toLowerCase());
+    let name = entry.base;
+    if (group.length > 1) {
+      const hash = crypto.createHash('sha256').update(entry.source).digest('hex').slice(0, 8);
+      name = `${entry.base}-${hash}`;
+    }
+    let candidate = name;
+    let counter = 1;
+    while (used.has(candidate.toLowerCase())) candidate = `${name}-${++counter}`;
+    used.add(candidate.toLowerCase());
+    const full = path.resolve(root, candidate);
+    const relative = path.relative(root, full);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new Error(`目标 workspace 路径越出目标根目录：${entry.source} → ${full}`);
+    }
+    paths.set(entry.source, full);
+    if (group.length > 1 && group[0] === entry) {
+      collisionGroups.push({ name: entry.base, sources: group.map((item) => item.source) });
+    }
+  }
+  return { targetRoot: root, paths, collisionGroups };
+}
+
+/** 读取恢复包里可选的 workspace.json 快照。 */
+function readRestoreWorkspaceSnapshot(staging, warnings) {
+  const file = path.join(staging, 'workspace.json');
+  if (!fs.existsSync(file)) return null;
+  try {
+    const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!isWorkspaceStateShape(state)) throw new Error('缺少 global 或 tables.workspaces');
+    if (state.unit?.name !== 'workspace' || Number(state.unit?.version) !== WORKSPACE_SNAPSHOT_VERSION) {
+      throw new Error(`不支持的工作区快照版本 ${state.unit?.name ?? '?'} v${state.unit?.version ?? '?'}`);
+    }
+    for (const [id, record] of Object.entries(state.tables.workspaces)) {
+      if (!record || typeof record.path !== 'string' || !Array.isArray(record.sessionIds)) {
+        throw new Error(`workspace ${id} 的记录不合法`);
+      }
+    }
+    const workspaceIds = Array.isArray(state.global.workspaceIds) ? state.global.workspaceIds : [];
+    if (!workspaceIds.length && Object.keys(state.tables.workspaces).length) {
+      state.global.workspaceIds = Object.keys(state.tables.workspaces);
+    }
+    return state;
+  } catch (error) {
+    warnings.push(`workspace.json 快照已忽略：${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
 }
 
 export function fmtBytes(n) {
@@ -384,6 +569,30 @@ export function pack(options) {
 
     if (!indexEntries.length) throw new Error('没有匹配到任何会话');
 
+    // workspace.json 快照：全量包保留全部 workspace（含空工作区），子集包只保留相关 workspace。
+    const allScope = !options.sessionIds?.length && !options.workspace;
+    const { state: workspaceState, error: workspaceStateError } = loadWorkspaceState(dshHome);
+    let workspaceSnapshot = null;
+    if (workspaceState) {
+      workspaceSnapshot = buildWorkspaceSnapshot(workspaceState, indexEntries.map((e) => e.id), allScope);
+    }
+    if (workspaceSnapshot) {
+      fs.writeFileSync(path.join(staging, 'workspace.json'), JSON.stringify(workspaceSnapshot, null, 2) + '\n');
+    }
+    const workspaceWarning = workspaceState && !workspaceSnapshot
+      ? 'workspace.json 的版本或结构不受支持，未写入工作区快照'
+      : workspaceStateError
+        ? `workspace.json 读取失败：${workspaceStateError}`
+        : null;
+    const workspaceStateSummary = workspaceSnapshot
+      ? {
+          included: true,
+          workspaces: Object.keys(workspaceSnapshot.tables.workspaces).length,
+          archivedSessions: workspaceSnapshot.global.archivedSessionIds.length,
+          pinnedSessions: workspaceSnapshot.global.pinnedSessionIds.length,
+        }
+      : { included: false, ...(workspaceWarning ? { warning: workspaceWarning } : {}) };
+
     const totals = indexEntries.reduce(
       (acc, e) => {
         acc.sessions++;
@@ -404,6 +613,7 @@ export function pack(options) {
       dshHome,
       mediaExt: Object.fromEntries(mediaExt),
       truncatedTranscripts: truncated,
+      workspaceState: workspaceStateSummary,
       totals,
       sessions: indexEntries,
     };
@@ -423,6 +633,9 @@ export function pack(options) {
       sourceBytes: bytesLog,
       titles: indexEntries.map((e) => e.title).slice(0, 20),
       truncated,
+      workspaceSnapshot: Boolean(workspaceSnapshot),
+      workspaceCount: workspaceSnapshot ? Object.keys(workspaceSnapshot.tables.workspaces).length : 0,
+      warnings: workspaceWarning ? [workspaceWarning] : [],
     };
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
@@ -436,6 +649,10 @@ function renderIndex(summary) {
   L.push(`- 来源：\`${summary.dshHome}\``);
   L.push(`- 会话 ${summary.totals.sessions} · 记录 ${summary.totals.records.toLocaleString()} · Token ${summary.totals.tokens.total.toLocaleString()}`);
   L.push(`- 原始日志 ${fmtBytes(summary.totals.bytes)}`, '');
+  if (summary.workspaceState?.included) {
+    L.push(`- 工作区快照：${summary.workspaceState.workspaces} 个 workspace（归档 ${summary.workspaceState.archivedSessions}，置顶 ${summary.workspaceState.pinnedSessions}）`);
+  }
+  L.push('');
   const byWs = {};
   for (const e of summary.sessions) (byWs[e.workspace] ??= []).push(e);
   for (const [slug, items] of Object.entries(byWs)) {
@@ -522,6 +739,7 @@ export function sessionLogPath(dshHome, cwd, id, version) {
  * @param {boolean} [options.overwrite=false]
  * @param {boolean} [options.createWorkspaceDirs=true] - 创建失败只记警告，不中断导入
  * @param {string} [options.targetCwd] - 把会话改挂到本机这个工作区（跨机器导入用）
+ * @param {string} [options.targetRoot] - 目标根目录；按每个会话原 cwd 的最后一段目录名在其下拆分 workspace
  * @param {string} [options.fallbackCwd] - 原工作区在本机不存在时的兜底工作区（不传则不改挂）
  * @param {boolean} [options.dryRun=false]
  */
@@ -535,6 +753,8 @@ export async function restore(options) {
   const createDirs = options.createWorkspaceDirs !== false;
   const dryRun = options.dryRun === true;
   const targetCwd = typeof options.targetCwd === 'string' && options.targetCwd.trim() ? path.resolve(options.targetCwd.trim()) : null;
+  const targetRoot = typeof options.targetRoot === 'string' && options.targetRoot.trim() ? path.resolve(options.targetRoot.trim()) : null;
+  if (targetCwd && targetRoot) throw new Error('targetCwd 与 targetRoot 不能同时指定');
   const fallbackCwd = typeof options.fallbackCwd === 'string' && options.fallbackCwd.trim() ? path.resolve(options.fallbackCwd.trim()) : null;
   const staging = isDirectory ? zipPath : fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-restore-'));
   const result = {
@@ -548,6 +768,9 @@ export async function restore(options) {
     workspaces: [],
     warnings: [],
     targetCwd,
+    targetRoot,
+    workspaceState: null,
+    workspacePathMap: {},
     remapped: 0,
     dryRun,
   };
@@ -571,6 +794,33 @@ export async function restore(options) {
         const header = tryReadHeader(path.join(staging, f));
         return { id: header?.id ?? path.basename(path.dirname(f)), cwd: header?.cwd ?? null, files: { log: f }, _path: f };
       });
+    }
+
+    result.workspaceState = readRestoreWorkspaceSnapshot(staging, result.warnings);
+
+    // targetRoot 模式需要先把本包里所有原始 cwd / workspace 路径统一规划成唯一的目标目录，
+    // 这样后续 host 端合并 workspace.json 时和 session header 的 cwd 完全一致。
+    if (targetRoot) {
+      const sourcePaths = new Set();
+      if (result.workspaceState) {
+        for (const record of Object.values(result.workspaceState.tables.workspaces)) {
+          if (typeof record.path === 'string' && record.path.trim()) sourcePaths.add(record.path);
+        }
+      }
+      for (const entry of entries) {
+        const logRel = entry.files?.log ?? entry._path ?? null;
+        const jsonlRel = entry.files?.jsonl ?? null;
+        let logAbs = logRel ? path.join(staging, logRel) : null;
+        if (!logAbs || !fs.existsSync(logAbs)) logAbs = jsonlRel ? path.join(staging, jsonlRel) : null;
+        const header = logAbs && fs.existsSync(logAbs) ? tryReadHeader(logAbs) : null;
+        const originalCwd = header?.cwd ?? (typeof entry.cwd === 'string' ? entry.cwd : null);
+        if (typeof originalCwd === 'string' && originalCwd.trim()) sourcePaths.add(originalCwd);
+      }
+      const plan = planTargetRootPaths(targetRoot, sourcePaths);
+      result.workspacePathMap = Object.fromEntries(plan.paths);
+      for (const group of plan.collisionGroups) {
+        result.warnings.push(`原 workspace 名冲突：${group.name}（${group.sources.length} 个）已用哈希后缀区分`);
+      }
     }
 
     for (const entry of entries) {
@@ -605,16 +855,25 @@ export async function restore(options) {
       let cwd = originalCwd;
       let payloadText = text;
 
-      // 改挂目标：显式 targetCwd 优先；否则原工作区在本机不存在时用兜底工作区
-      // （Windows/macOS 互导时，会话头里的路径几乎一定不存在，不改挂就成"找不到工作区"）
+      // 改挂目标：
+      // - targetCwd：所有会话改挂到同一个本地工作区（旧模式）
+      // - targetRoot：按原 cwd 最后一段目录名，在目标根目录下创建/复用对应 workspace
+      // - 都没有：原工作区在本机不存在时才使用兜底工作区
       let remapTo = targetCwd;
-      if (!remapTo && fallbackCwd && originalCwd && !fs.existsSync(originalCwd)) remapTo = fallbackCwd;
+      if (!remapTo && targetRoot && originalCwd) {
+        remapTo = result.workspacePathMap[originalCwd] ?? null;
+        if (!remapTo) {
+          result.failed.push({ id, reason: `无法为原工作区计算目标路径：${originalCwd}` });
+          continue;
+        }
+      }
+      if (!remapTo && !targetRoot && fallbackCwd && originalCwd && !fs.existsSync(originalCwd)) remapTo = fallbackCwd;
       if (remapTo && originalCwd !== remapTo) {
         const rewritten = JSON.stringify({ ...header, cwd: remapTo });
         payloadText = nl < 0 ? rewritten : rewritten + text.slice(nl);
         cwd = remapTo;
         result.remapped++;
-        if (!targetCwd) {
+        if (!targetCwd && !targetRoot) {
           result.warnings.push(`原工作区在本机不存在，已挂到默认工作区：${originalCwd} → ${remapTo}`);
         }
       }
@@ -636,7 +895,11 @@ export async function restore(options) {
       // 只比对目标路径会产生重复会话，因此按 id 跨工作区检测。
       const copies = findSessionCopies(dshHome, id, version);
       const exists = copies.includes(target.file);
-      if (copies.length && !overwrite) {
+      const preexisting = copies.length > 0;
+      let previousCwd = null;
+      if (preexisting) previousCwd = tryReadHeader(copies[0])?.cwd ?? null;
+      const cwdChanged = preexisting && previousCwd !== cwd;
+      if (preexisting && !overwrite) {
         result.skipped.push({ id, reason: '已存在（加 overwrite 可覆盖或迁移）', path: copies[0] });
         continue;
       }
@@ -687,7 +950,19 @@ export async function restore(options) {
         }
       }
 
-      result.restored.push({ id, cwd, originalCwd, remapped: originalCwd !== cwd, path: target.file, replaced: exists, records: recordCount, copiesRemoved });
+      result.restored.push({
+        id,
+        cwd,
+        originalCwd,
+        remapped: originalCwd !== cwd,
+        path: target.file,
+        replaced: exists,
+        preexisting,
+        previousCwd,
+        cwdChanged,
+        records: recordCount,
+        copiesRemoved,
+      });
       if (cwd && !result.workspaces.includes(cwd)) result.workspaces.push(cwd);
     }
 
@@ -720,7 +995,9 @@ export async function restore(options) {
     }
 
     if (result.restored.length && !dryRun) {
-      result.note = '会话日志已写入；若侧边栏仍显示「未分组」，用 /pack attach-all <工作区路径> 批量挂载（或重启 DSH 后重试自动挂载）';
+      result.note = result.workspaceState
+        ? '会话日志已写入；workspace.json 快照将由 DSH 插件的 Host 代码合并到当前工作区状态。'
+        : '会话日志已写入；若侧边栏仍显示「未分组」，用 /pack attach-all <工作区路径> 批量挂载（或在 DSH 插件中重试自动挂载）';
     }
     return result;
   } finally {
@@ -768,13 +1045,36 @@ function scanZipEntries(staging) {
 
 function tryReadHeader(file) {
   try {
-    const buf = fs.readFileSync(file);
-    const text = file.endsWith('.zstd') ? decompressFrames(buf).text : buf.toString('utf8');
+    const fd = fs.openSync(file, 'r');
+    let buf;
+    try {
+      const size = fs.fstatSync(fd).size;
+      buf = Buffer.alloc(Math.min(size, 512 * 1024));
+      fs.readSync(fd, buf, 0, buf.length, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    let text;
+    if (file.endsWith('.zstd')) {
+      // header 固定在第一帧。先按第一帧长度截取，避免把几百 MB 的日志全部解压出来。
+      text = decompressFrames(buf.subarray(0, frameLength(buf))).text;
+    } else {
+      text = buf.toString('utf8');
+    }
     const line = text.split('\n').find((l) => l.trim());
     const head = JSON.parse(line);
     return head.type === 'session' ? head : null;
   } catch {
-    return null;
+    // 首帧比 512 KiB 还大等极少见情况：退回完整读取。
+    try {
+      const buf = fs.readFileSync(file);
+      const text = file.endsWith('.zstd') ? decompressFrames(buf).text : buf.toString('utf8');
+      const line = text.split('\n').find((l) => l.trim());
+      const head = JSON.parse(line);
+      return head.type === 'session' ? head : null;
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -955,7 +1255,7 @@ export async function listRestorable(zipPath) {
 // ---------------------------------------------------------------- CLI（自检 / 手工操作）
 
 function parseCli(argv) {
-  const valueFlags = new Set(['--out', '--dsh-home', '--workspace']);
+  const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-root', '--target-cwd']);
   const flags = new Set();
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
@@ -995,8 +1295,11 @@ if (isMain && process.argv[2]) {
       dshHome: cli.get('--dsh-home'),
       overwrite: cli.flags.has('--overwrite'),
       dryRun: cli.flags.has('--dry-run'),
+      targetCwd: cli.get('--target-cwd'),
+      targetRoot: cli.get('--target-root'),
     });
-    console.log(JSON.stringify(r, null, 2));
+    const { workspaceState, ...summary } = r;
+    console.log(JSON.stringify({ ...summary, workspaceSnapshot: Boolean(workspaceState) }, null, 2));
   } else if (cmd === 'peek') {
     console.log(JSON.stringify(await listRestorable(cli.positional[0]), null, 2));
   }
