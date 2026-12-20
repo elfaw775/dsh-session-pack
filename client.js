@@ -252,6 +252,8 @@ window.__ModuleLoader__.load({
         const [overwrite, setOverwrite] = React.useState(false);
         const [targetCwd, setTargetCwd] = React.useState('');
         const [remapCwd, setRemapCwd] = React.useState(false);
+        const [targetRoot, setTargetRoot] = React.useState('');
+        const [splitWorkspaces, setSplitWorkspaces] = React.useState(false);
         const [defaultCwd, setDefaultCwd] = React.useState('');
         const [state, setState] = React.useState({ kind: 'idle', text: null });
         const fileRef = React.useRef(null);
@@ -370,6 +372,7 @@ window.__ModuleLoader__.load({
                   zipPath: nativePath,
                   overwrite,
                   targetCwd: remapCwd ? targetCwd.trim() || undefined : undefined,
+                  targetRoot: splitWorkspaces ? targetRoot.trim() || undefined : undefined,
                 }),
               });
               return;
@@ -378,6 +381,7 @@ window.__ModuleLoader__.load({
             const params = [];
             if (overwrite) params.push('overwrite=1');
             if (remapCwd && targetCwd.trim()) params.push(`targetCwd=${encodeURIComponent(targetCwd.trim())}`);
+            if (splitWorkspaces && targetRoot.trim()) params.push(`targetRoot=${encodeURIComponent(targetRoot.trim())}`);
             const url = params.length ? `${UNPACK_ROUTE}?${params.join('&')}` : UNPACK_ROUTE;
             await post({ url, headers: { 'content-type': 'application/zip' }, body: bytes });
           } catch (error) {
@@ -393,7 +397,12 @@ window.__ModuleLoader__.load({
           }
           return post({
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ zipPath: value, overwrite, targetCwd: remapCwd ? targetCwd.trim() || undefined : undefined }),
+            body: JSON.stringify({
+              zipPath: value,
+              overwrite,
+              targetCwd: remapCwd ? targetCwd.trim() || undefined : undefined,
+              targetRoot: splitWorkspaces ? targetRoot.trim() || undefined : undefined,
+            }),
           });
         };
 
@@ -497,7 +506,7 @@ window.__ModuleLoader__.load({
           h(
             'p',
             { className: 'dsp-tab-hint' },
-            '导入由「导出会话 ZIP」或 /pack 生成的压缩包；还原后会话会出现在侧边栏原来的工作区下（重启后归组）。',
+            '导入由「导出会话 ZIP」或 /pack 生成的压缩包；包内的 workspace.json 会和当前工作区状态合并，已有工作区、会话归属及归档/置顶状态本机优先。导入会话的模型路由在本机不可用时会自动切到当前宿主的默认可用模型。',
           ),
           h(
             'div',
@@ -539,8 +548,16 @@ window.__ModuleLoader__.load({
             h(
               'label',
               { className: 'dsp-check' },
-              h('input', { type: 'checkbox', checked: remapCwd, onChange: (e) => setRemapCwd(e.target.checked) }),
-              '导入到本机工作区',
+              h('input', {
+                type: 'checkbox',
+                checked: remapCwd,
+                onChange: (e) => {
+                  const checked = e.target.checked;
+                  setRemapCwd(checked);
+                  if (checked) setSplitWorkspaces(false);
+                },
+              }),
+              '导入到单个本机工作区（全部会话放一起）',
             ),
             h('input', {
               type: 'text',
@@ -552,9 +569,35 @@ window.__ModuleLoader__.load({
             }),
           ),
           h(
+            'div',
+            { className: 'dsp-tab-row' },
+            h(
+              'label',
+              { className: 'dsp-check' },
+              h('input', {
+                type: 'checkbox',
+                checked: splitWorkspaces,
+                onChange: (e) => {
+                  const checked = e.target.checked;
+                  setSplitWorkspaces(checked);
+                  if (checked) setRemapCwd(false);
+                },
+              }),
+              '按原 workspace 拆分到目标根目录',
+            ),
+            h('input', {
+              type: 'text',
+              className: 'dsp-input',
+              disabled: !splitWorkspaces,
+              placeholder: '例如 D:\\work\\imported',
+              value: targetRoot,
+              onChange: (e) => setTargetRoot(e.target.value),
+            }),
+          ),
+          h(
             'p',
             { className: 'dsp-tab-hint' },
-            '跨机器导入（如 Mac → Windows）建议勾选：包内是原机器路径，本机不存在时会话会「能看但不能发消息」。不勾选时，原工作区不存在会自动挂到本机默认工作区（Host 配置 defaultWorkspace 可改）；目标目录如果还不是工作区，会自动新建并挂好。',
+            '跨机器导入建议使用「拆分到目标根目录」：每个原 workspace 会在根目录下建立一个同名子工作区（例如 .../DSH/test），并按包内 workspace.json 合并。已有工作区、已有会话的归属/归档/置顶状态本机优先；只使用「单个本机工作区」时全部会话会归到同一工作区。',
           ),
           h('h3', { className: 'dsp-tab-title' }, '修复会话日志'),
           h(

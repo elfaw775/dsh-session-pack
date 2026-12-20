@@ -21,7 +21,7 @@ import { writeDshSession, toDshRecords } from './sources/to-dsh.js';
 import { writeCodexSession } from './sources/to-codex.js';
 
 function parse(argv) {
-  const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-cwd', '--fallback-cwd', '--source', '--db', '--root', '--session', '--limit', '--cwd', '--to', '--codex-home']);
+  const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-cwd', '--target-root', '--fallback-cwd', '--source', '--db', '--root', '--session', '--limit', '--cwd', '--to', '--codex-home']);
   const flags = new Set();
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
@@ -42,7 +42,7 @@ const USAGE = `dsh-session-pack —— 把 DSH 会话打包成 ZIP，或从 ZIP 
   dsh-session-pack pack [--all] [--workspace <工作区slug子串>] [<会话id或前缀...>]
                         [--out <输出目录>] [--raw] [--no-media]
   dsh-session-pack restore <zip|目录> [--dsh-home <DSH目录>] [--target-cwd <工作区>]
-                            [--overwrite] [--dry-run]
+                            [--target-root <目标根目录>] [--overwrite] [--dry-run]
   dsh-session-pack peek <zip>
   dsh-session-pack list [--out <目录>]
   dsh-session-pack repair [--dsh-home <DSH目录>] [--dry-run]   # 修复历史版本写坏的日志
@@ -78,7 +78,9 @@ async function main() {
       includeMedia: !cli.flags.has('--no-media'),
     });
     process.stdout.write(`${result.sessions} 个会话、${result.records} 条记录 → ${result.zipPath}（${fmtBytes(result.bytes)}）\n`);
+    if (result.workspaceSnapshot) process.stdout.write(`workspace.json 快照：${result.workspaceCount} 个 workspace\n`);
     if (result.mediaCopied) process.stdout.write(`附件 ${result.mediaCopied} 个\n`);
+    for (const w of result.warnings ?? []) process.stdout.write(`⚠️  ${w}\n`);
     return 0;
   }
 
@@ -94,12 +96,16 @@ async function main() {
       overwrite: cli.flags.has('--overwrite'),
       dryRun: cli.flags.has('--dry-run'),
       targetCwd: cli.get('--target-cwd'),
+      targetRoot: cli.get('--target-root'),
       fallbackCwd: cli.get('--fallback-cwd') ?? defaultWorkspacePath(dshHome),
     });
     process.stdout.write(`${r.dryRun ? '演练' : '还原'}完成：${r.restored.length} 个会话，跳过 ${r.skipped.length}，失败 ${r.failed.length}\n`);
     for (const s of r.restored.slice(0, 10)) process.stdout.write(`  • ${s.id}${s.cwd ? ` → ${s.cwd}` : ''}${s.replaced ? '（覆盖）' : ''}\n`);
     if (r.restored.length > 10) process.stdout.write(`  … 另外 ${r.restored.length - 10} 个\n`);
     if (r.attachments.copied) process.stdout.write(`附件写入 ${r.attachments.copied} 个\n`);
+    if (r.workspaceState) {
+      process.stdout.write('提示：CLI 只还原会话日志；workspace.json 合并和模型路由适配需在 DSH 中通过插件/工具执行（本机不会直接改写 workspace.json 或模型选择）。\n');
+    }
     for (const w of r.warnings.slice(0, 5)) process.stdout.write(`⚠️  ${w}\n`);
     if (r.note) process.stdout.write(`${r.note}\n`);
     return r.failed.length && !r.restored.length ? 1 : 0;
