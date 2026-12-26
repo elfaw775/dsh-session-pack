@@ -172,6 +172,14 @@ node cli.js import --source codex --list         # 列出 Codex 会话
 
 本项目基于 **MIT** 协议发布，详情见 [LICENSE](LICENSE)。
 
+## npm 下载量
+
+<a href="https://www.npmjs.com/package/dsh-session-pack">
+  <img src="docs/npm-downloads.svg" alt="dsh-session-pack npm 下载量趋势（近 30 天）" width="100%">
+</a>
+
+每日下载数据来自 npm 官方 downloads API，可运行 `node scripts/update-npm-downloads-chart.mjs` 重新生成。
+
 ## Star History
 
 <a href="https://www.star-history.com/#elfaw775/dsh-session-pack&type=date&legend=top-left">

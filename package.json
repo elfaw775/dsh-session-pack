@@ -74,5 +74,8 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "scripts": {
+    "chart:downloads": "node scripts/update-npm-downloads-chart.mjs"
   }
 }
