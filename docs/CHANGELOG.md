@@ -678,3 +678,64 @@ Host 在恢复会话日志后、接入侧栏前，先识别：
 - 在真实 DSH Host 下探测到 `deepseek-official` 模型列表为空、`deepseek-account` 提供
   `deepseek-flash` / `deepseek-v4-pro`，并成功批量适配 134 个使用不可用官方路由的旧会话；
 - 适配后扫描为 0 个待适配、0 个失败、0 个未解决。
+
+## 1.14.0 —— ChatGPT raw conversation JSON 导入与 DSH 0.3 兼容
+
+### ChatGPT raw JSON → DSH
+
+`import --source chatgpt` 新增读取 ChatGPT raw conversation JSON：
+
+- 支持单个 raw conversation 对象（`conversation_id` / `mapping` / `current_node`）以及官方
+  `conversations.json` 数组。
+- 沿 `current_node` → root 的活动分支导入；默认丢弃其他分支。
+- 保留 user / assistant 文本、`thoughts` 中的思考摘要，以及 `code` 工具调用和
+  `execution_output` / `code` 工具输出。工具调用与输出通过 `metadata.work_activity` 的
+  item id 配对（包括空输出和挂在先前调用链上的输出），失败时回退到父节点/最近调用。
+- `multimodal_text` 的图片和消息 `metadata.attachments` 在 JSON 中只有文件引用时，写成
+  `[图片：文件名]` / `[附件：文件名]` 占位。附件二进制与 ChatGPT 已截断的工具输出没有
+  存在 JSON 里，无法补回。
+- 保留原标题（按 DSH 标题字节上限截断），作为用户标题事件写入并在之后固定；会话 ID 使用
+  conversation id。
+
+```bash
+dsh-session-pack import --source chatgpt --file chatgpt-raw.json --list
+dsh-session-pack import --source chatgpt --file chatgpt-raw.json --cwd <目标工作区>
+dsh-session-pack import --source chatgpt --root <JSON目录> --list
+```
+
+CLI 的 `--file` 支持单个文件，`--root` 可以是文件或递归扫描 `.json` 的目录。
+
+### DSH 0.3 Host 兼容
+
+- Host 端 `@deepseek-ai/schemastery` / `@deepseek-ai/dsh-tools` 改为优先普通 ESM 解析，
+  失败时从 `DSH_INSTALL_DIR`、进程入口或 `process.resourcesPath` 向上寻找 DSH Host 的
+  `node_modules/@deepseek-ai/*`。修复 DSH 0.3.0-rc.4 下插件无法激活、模型工具不显示的问题。
+
+### 导入后侧栏即时可见
+
+以前 CLI `import` 只写 DSH 日志，宿主工具 `attach_session` 只调用工作区的
+`attachSession()`，都不会通知 DSH 0.3 正在运行的客户端。会话已经写盘并且
+`sessionController.list()` 能查到它，但侧栏仍要等一次重新连接/重启才会看到。
+
+现在补上了完整的 Host 收尾：
+
+- `restore_sessions`、设置页/HTTP 导入、`/pack restore` 在写盘、合并工作区之后，
+  通过 `sessionController.list()` 取得会话 summary，并发出 DSH Session Controller
+  自己使用的 `api-session/added` 事件，让已连接客户端 upsert 侧栏行。
+- `attach_session`、`/pack attach`、`attach_all_sessions` 挂载后同样通知客户端，
+  不再需要用户手动刷新。
+- CLI `import` 写完后把会话 id 原子地放进
+  `$DSH_HOME/storages/session-pack/inbox/`。Host 插件轮询该目录，先按 cwd 挂载
+  工作区，再发出同一份 summary 通知。DSH 没运行时会留在队列里，下次启动处理；
+  旧版 DSH 没有 `sessionController.list` 时安静跳过。
+- 这个修复不需要 `agents.resume()`，也不会为了显示会话而把大日志常驻为 live agent，
+  更不会发送任何 prompt。
+
+### 验证
+
+- 用真实 ChatGPT raw JSON（`整理并转为PDF`，226 个 mapping 节点）验证：
+  120 条规范化消息（28 user / 59 assistant / 33 tool），35 个工具调用，33 个工具输出全部配对；
+  生成 334 条 DSH v4 事件并通过 DSH 0.3 的 `validateSessionLog` 与 `checkDshGrammar`；
+  Codex rollout 346 条，迁移后 28 轮 / 99 个 thread items。
+- 用 mock Host / 临时 DSH home 验证会话公告、缺失 id、旧版降级、CLI inbox 的导入挂载、
+  原子请求、重复 id、损坏请求隔离与处理后清理。

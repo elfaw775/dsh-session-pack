@@ -18,11 +18,57 @@ import { Readable } from 'node:stream';
 import { Worker } from 'node:worker_threads';
 import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
-import z from '@deepseek-ai/schemastery';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import { pathToFileURL } from 'node:url';
 import { pack, restore, listZips, listRestorable, discoverSessions, readLog, projectKey, fmtBytes, repairSessionLogs, defaultWorkspacePath } from './engine.js';
 import { samePath, ensureWorkspaceAtPath, mergeRestoredWorkspaceState } from './workspace-merge.js';
 import { adaptSessionModels } from './model-adaptation.js';
+import { announceSessionList, processSessionRefreshInbox, sessionRefreshInboxDir } from './session-notify.js';
+
+/**
+ * DSH Host packages are not always resolvable from an npm-linked plugin file
+ * (DSH 0.3 loads the profile package through a real path outside the app's
+ * node_modules). Resolve from the regular module resolver first, then from the
+ * Host installation advertised by DSH_INSTALL_DIR.
+ */
+function findDshHostPackage(specifier) {
+  const candidates = [];
+  if (process.env.DSH_INSTALL_DIR) candidates.push(path.dirname(process.env.DSH_INSTALL_DIR));
+  for (const arg of process.argv.slice(1)) {
+    if (typeof arg !== 'string' || !/app\.asar|dsh/i.test(arg)) continue;
+    let dir = path.resolve(arg.replace(/^--[^=]+=/, ''));
+    try {
+      if (fs.statSync(dir).isFile()) dir = path.dirname(dir);
+    } catch {
+      dir = path.dirname(dir);
+    }
+    candidates.push(dir);
+  }
+  if (process.resourcesPath) candidates.push(path.join(process.resourcesPath, 'app.asar', 'dsh'));
+  for (let dir of candidates) {
+    for (let depth = 0; depth < 12; depth += 1) {
+      const candidate = path.join(dir, 'node_modules', ...specifier.split('/'));
+      if (fs.existsSync(path.join(candidate, 'package.json'))) return candidate;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return null;
+}
+
+async function importDshHostPackage(specifier, entry) {
+  try {
+    return await import(specifier);
+  } catch (error) {
+    if (error?.code !== 'ERR_MODULE_NOT_FOUND') throw error;
+  }
+  const packageDir = findDshHostPackage(specifier);
+  if (!packageDir) throw new Error(`无法解析 DSH Host 依赖 ${specifier}`);
+  return import(pathToFileURL(path.join(packageDir, ...entry.split('/'))).href);
+}
+
+const z = (await importDshHostPackage('@deepseek-ai/schemastery', 'lib/index.mjs')).default;
+const { defineTool } = await importDshHostPackage('@deepseek-ai/dsh-tools', 'lib/index.js');
 
 /** Cordis 插件名。 */
 export const name = 'session-pack';
@@ -138,6 +184,7 @@ function summarizeRestore(r) {
       + `${fallback ? `（目标默认 ${fallback.provider}/${fallback.model}）` : ''}`,
     );
   }
+  if (r.listRefresh?.announced) lines.push(`会话列表已通知刷新：${r.listRefresh.announced} 个会话`);
   for (const w of r.warnings.slice(0, 4)) lines.push(`⚠️ ${w}`);
   if (r.note) lines.push(r.note);
   return lines.join('\n');
@@ -229,6 +276,7 @@ async function attachAllSessions(ctx, dshHome, options = {}) {
   let already = 0;
   let skipped = 0;
   const failed = [];
+  const touched = [];
   for (const s of sessions) {
     let cwd = null;
     try {
@@ -248,10 +296,14 @@ async function attachAllSessions(ctx, dshHome, options = {}) {
     }
     const r = await attachSessionToWorkspace(ctx, s.id, dshHome);
     if (!r.ok) failed.push({ id: s.id, error: r.error });
-    else if (r.already) already += 1;
-    else attached += 1;
+    else {
+      touched.push(s.id);
+      if (r.already) already += 1;
+      else attached += 1;
+    }
   }
-  return { ok: true, scanned: sessions.length, cwd: onlyCwd, attached, already, skipped, failedCount: failed.length, failedSample: failed.slice(0, 10) };
+  const listRefresh = !options.dryRun && touched.length ? await announceSessionList(ctx, touched) : null;
+  return { ok: true, scanned: sessions.length, cwd: onlyCwd, attached, already, skipped, failedCount: failed.length, failedSample: failed.slice(0, 10), listRefresh };
 }
 
 /**
@@ -381,6 +433,13 @@ export function apply(ctx, config = {}) {
     }
     const notes = await attachRestored(report);
     if (notes.length) report.warnings.push(...notes.map((n) => `合并工作区失败：${n}`));
+    try {
+      const listRefresh = await announceSessionList(ctx, report.restored.map((item) => item.id));
+      report.listRefresh = listRefresh;
+      if (!listRefresh.ok) report.warnings.push(`会话列表刷新失败：${listRefresh.error ?? '未知错误'}`);
+    } catch (error) {
+      report.warnings.push(`会话列表刷新失败：${error instanceof Error ? error.message : String(error)}`);
+    }
   };
 
   const track = (promise) => {
@@ -508,7 +567,11 @@ export function apply(ctx, config = {}) {
         schema: { type: 'object', additionalProperties: true },
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
       },
-      execute: async (args) => attachSessionToWorkspace(ctx, args.sessionId, dshHome),
+      execute: async (args) => {
+        const result = await attachSessionToWorkspace(ctx, args.sessionId, dshHome);
+        if (result.ok) result.listRefresh = await announceSessionList(ctx, [args.sessionId]);
+        return result;
+      },
     }),
   );
 
@@ -755,6 +818,60 @@ export function apply(ctx, config = {}) {
     routeState.error = error instanceof Error ? error.message : String(error);
   }
 
+  // CLI import 的跨进程收尾：CLI 把“已导入的会话 id”写进 DSH_HOME 的 inbox，
+  // 这里用 Host 的 sessionController / workspaceRegistry 完成挂载并通知已连接
+  // 的 DSH 客户端。仅写日志文件不会让 DSH 0.3 的侧栏即时出现会话。
+  const notifyWarn = (message) => {
+    const text = typeof message === 'string' ? message : message instanceof Error ? message.message : String(message);
+    try {
+      ctx.logger?.warn?.(`session-pack: ${text}`);
+    } catch {
+      try {
+        console.warn(`session-pack: ${text}`);
+      } catch {
+        /* 日志失败不应影响导入 */
+      }
+    }
+  };
+  let notifyRunning = false;
+  let notifyAgain = false;
+  const runNotifyInbox = async () => {
+    if (notifyRunning) {
+      notifyAgain = true;
+      return;
+    }
+    notifyRunning = true;
+    try {
+      do {
+        notifyAgain = false;
+        await processSessionRefreshInbox(dshHome, {
+          attach: async (sessionId) => {
+            const result = await attachSessionToWorkspace(ctx, sessionId, dshHome);
+            if (!result.ok) throw new Error(result.error || 'attach failed');
+          },
+          announce: (ids) => announceSessionList(ctx, ids),
+          warn: notifyWarn,
+        });
+      } while (notifyAgain);
+    } catch (error) {
+      notifyWarn(error);
+    } finally {
+      notifyRunning = false;
+    }
+  };
+  try {
+    fs.mkdirSync(sessionRefreshInboxDir(dshHome), { recursive: true });
+  } catch (error) {
+    notifyWarn(error);
+  }
+  const notifyTimer = setInterval(() => {
+    void runNotifyInbox();
+  }, 500);
+  if (typeof notifyTimer.unref === 'function') notifyTimer.unref();
+  ctx.effect(() => () => clearInterval(notifyTimer), 'session-pack: refresh inbox');
+  // 处理上一次 Host 进程遗留的通知，例如刚执行过 CLI import 但旧 Host 尚未重启。
+  void runNotifyInbox();
+
   // 插件卸载时等待在跑的任务收敛
   ctx.effect(() => () => Promise.allSettled([...active]));
 }
@@ -861,6 +978,7 @@ async function unpackHttpResponse(request, { cfg, dshHome, fallbackCwd, finalize
     workspaces: r.workspaces,
     workspaceMerge: r.workspaceMerge ?? null,
     modelAdaptation: r.modelAdaptation ?? null,
+    listRefresh: r.listRefresh ?? null,
     detail: summarizeRestore(r),
     items: r.restored.slice(0, 50).map((x) => ({ id: x.id, cwd: x.cwd, replaced: x.replaced })),
   });
@@ -999,6 +1117,7 @@ async function handleCommand(invocation, { dshHome, cfg, runPack, runRestore }) 
       const r = await attachAllSessions(ctx, dshHome, target ? { cwd: target } : {});
       if (!r.ok) return fail(r.error);
       const lines = [`扫描 ${r.scanned} 个会话：新挂载 ${r.attached}，已在工作区 ${r.already}，跳过 ${r.skipped}，失败 ${r.failedCount}`];
+      if (r.listRefresh?.announced) lines.push(`会话列表已通知刷新：${r.listRefresh.announced} 个`);
       for (const f of r.failedSample) lines.push(`  ✗ ${f.id} — ${f.error}`);
       return ok(lines.join('\n'));
     }
@@ -1021,9 +1140,16 @@ async function handleCommand(invocation, { dshHome, cfg, runPack, runRestore }) 
       const matches = matchSessions(dshHome, target);
       if (!matches.length) return fail(`找不到会话：${target}`);
       const lines = [];
+      const touched = [];
       for (const m of matches.slice(0, 5)) {
         const result = await attachSessionToWorkspace(ctx, m.id, dshHome);
+        if (result.ok) touched.push(m.id);
         lines.push(result.ok ? `✅ ${m.id} → ${result.workspace}${result.already ? '（本来就已挂载）' : ''}` : `❌ ${m.id} — ${result.error}`);
+      }
+      if (touched.length) {
+        const notice = await announceSessionList(ctx, touched);
+        if (notice.ok && !notice.unsupported) lines.push(`会话列表已通知刷新：${notice.announced} 个`);
+        else if (!notice.ok) lines.push(`⚠️ 会话列表刷新失败：${notice.error ?? '未知错误'}`);
       }
       return ok(lines.join('\n'));
     }

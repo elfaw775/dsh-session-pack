@@ -8,8 +8,8 @@
  *   dsh-session-pack peek <zip>
  *   dsh-session-pack list [--out <目录>]
   dsh-session-pack repair [--dsh-home <DSH目录>] [--dry-run]   # 修复历史版本写坏的日志
-  dsh-session-pack import --source openclaw|pi|claude-code|codex [--list] [--session <id前缀>]
-                          [--db <sqlite文件>] [--root <目录>] [--dsh-home <DSH目录>]
+  dsh-session-pack import --source openclaw|pi|claude-code|codex|chatgpt [--list] [--session <id前缀>]
+                          [--db <sqlite文件>] [--root <目录>] [--file <chatgpt-raw.json>] [--dsh-home <DSH目录>]
                           [--cwd <工作区>] [--overwrite] [--dry-run] [--limit N]   # 把别家的会话转成 DSH 会话
   dsh-session-pack export --to codex [--session <id前缀>] [--all] [--codex-home <目录>] [--dry-run]  # DSH 会话写成 Codex rollout
  */
@@ -19,9 +19,10 @@ import { pack, restore, listZips, listRestorable, fmtBytes, resolveDshHome, repa
 import { readSessions } from './sources/index.js';
 import { writeDshSession, toDshRecords } from './sources/to-dsh.js';
 import { writeCodexSession } from './sources/to-codex.js';
+import { enqueueSessionRefresh } from './session-notify.js';
 
 function parse(argv) {
-  const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-cwd', '--target-root', '--fallback-cwd', '--source', '--db', '--root', '--session', '--limit', '--cwd', '--to', '--codex-home']);
+  const valueFlags = new Set(['--out', '--dsh-home', '--workspace', '--target-cwd', '--target-root', '--fallback-cwd', '--source', '--db', '--root', '--file', '--session', '--limit', '--cwd', '--to', '--codex-home']);
   const flags = new Set();
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
@@ -46,8 +47,8 @@ const USAGE = `dsh-session-pack —— 把 DSH 会话打包成 ZIP，或从 ZIP 
   dsh-session-pack peek <zip>
   dsh-session-pack list [--out <目录>]
   dsh-session-pack repair [--dsh-home <DSH目录>] [--dry-run]   # 修复历史版本写坏的日志
-  dsh-session-pack import --source openclaw|pi|claude-code|codex [--list] [--session <id前缀>]
-                          [--db <sqlite文件>] [--root <目录>] [--dsh-home <DSH目录>]
+  dsh-session-pack import --source openclaw|pi|claude-code|codex|chatgpt [--list] [--session <id前缀>]
+                          [--db <sqlite文件>] [--root <目录>] [--file <chatgpt-raw.json>] [--dsh-home <DSH目录>]
                           [--cwd <工作区>] [--overwrite] [--dry-run] [--limit N]   # 把别家的会话转成 DSH 会话
   dsh-session-pack export --to codex [--session <id前缀>] [--all] [--codex-home <目录>] [--dry-run]  # DSH 会话写成 Codex rollout
 
@@ -132,13 +133,16 @@ async function main() {
   if (cmd === 'import') {
     const source = cli.get('--source');
     if (!source) {
-      process.stderr.write('用法：dsh-session-pack import --source openclaw|pi|claude-code [--list] [--session <id前缀>]\n');
+      process.stderr.write('用法：dsh-session-pack import --source openclaw|pi|claude-code|codex|chatgpt [--list] [--session <id前缀>]\n');
       return 2;
     }
     const limit = cli.get('--limit') ? Number(cli.get('--limit')) : Infinity;
     let sessions;
     try {
-      sessions = readSessions(source, { db: cli.get('--db'), root: cli.get('--root') });
+      if (source === 'chatgpt' && !cli.get('--file') && !cli.get('--root')) {
+        throw new Error('chatgpt 来源需要 --file <JSON 文件> 或 --root <JSON 文件/目录>');
+      }
+      sessions = readSessions(source, { db: cli.get('--db'), root: cli.get('--root'), file: cli.get('--file') });
     } catch (error) {
       process.stderr.write(`读取失败：${error?.message ?? error}\n`);
       return 1;
@@ -167,6 +171,7 @@ async function main() {
     let ok = 0;
     let skipped = 0;
     const failures = [];
+    const writtenIds = [];
     for (const ir of chosen) {
       const cwdOverride = cli.get('--cwd');
       try {
@@ -178,6 +183,7 @@ async function main() {
           continue;
         }
         ok++;
+        writtenIds.push(result.id);
         if (ok <= 10) process.stdout.write(`  ${cli.flags.has('--dry-run') ? '可转换' : '已写入'} ${result.id}  ${result.records} 条记录  → ${result.path}\n`);
       } catch (error) {
         failures.push({ id: ir.id, reason: error?.message ?? String(error) });
@@ -185,6 +191,14 @@ async function main() {
     }
     process.stdout.write(`\n合计：${cli.flags.has('--dry-run') ? '可转换' : '已写入'} ${ok} 个，跳过 ${skipped} 个，失败 ${failures.length} 个\n`);
     for (const f of failures.slice(0, 10)) process.stdout.write(`  ✗ ${f.id} — ${f.reason}\n`);
+    if (!cli.flags.has('--dry-run') && writtenIds.length) {
+      try {
+        const queued = enqueueSessionRefresh(resolveDshHome(dshHome), writtenIds, { kind: 'import' });
+        if (queued) process.stdout.write('已排队 DSH 会话列表刷新：运行中的 DSH Host 会自动挂载到 cwd 工作区并通知侧栏。\n');
+      } catch (error) {
+        process.stdout.write(`⚠️  写入 DSH 会话列表刷新请求失败：${error?.message ?? error}\n`);
+      }
+    }
     return failures.length && !ok ? 1 : 0;
   }
 

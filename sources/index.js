@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { readChatgptSessions } from './chatgpt.js';
 
 /** ESM 里访问 CJS 内置模块（node:sqlite 只在较新 Node 上存在）。 */
 const requireBuiltin = createRequire(import.meta.url);
@@ -464,5 +465,6 @@ export function readSessions(source, options = {}) {
   if (source === 'pi') return readPiSessions(options.root);
   if (source === 'claude-code') return readClaudeCodeSessions(options.root);
   if (source === 'codex') return readCodexSessions(options.root);
+  if (source === 'chatgpt') return readChatgptSessions({ file: options.file, root: options.root });
   throw new Error(`不支持的来源：${source}`);
 }

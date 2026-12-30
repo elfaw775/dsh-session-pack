@@ -20,7 +20,7 @@
 
 ## 简介
 
-dsh-session-pack 是 DeepSeek Harness（DSH）的会话打包、还原与跨工具迁移插件。它能把单个会话、整个工作区或**全部会话**打包成一个 ZIP，带到另一台机器后再从 ZIP 完整还原；也支持把 OpenClaw、Pi、Claude Code、Codex 的会话转成 DSH 会话，或把 DSH 会话写回 Codex。所有解析、打包与还原都在本机完成，不上传任何会话内容与凭据。
+dsh-session-pack 是 DeepSeek Harness（DSH）的会话打包、还原与跨工具迁移插件。它能把单个会话、整个工作区或**全部会话**打包成一个 ZIP，带到另一台机器后再从 ZIP 完整还原；也支持把 OpenClaw、Pi、Claude Code、Codex、ChatGPT 的会话转成 DSH 会话，或把 DSH 会话写回 Codex。所有解析、打包与还原都在本机完成，不上传任何会话内容与凭据。
 
 ## 主要功能
 
@@ -29,7 +29,7 @@ dsh-session-pack 是 DeepSeek Harness（DSH）的会话打包、还原与跨工�
 - **图形界面**：设置 → 插件 →「会话打包」tab 一键导出全部、拖拽导入；侧边栏会话 `⋯` 菜单「导出会话 ZIP」。
 - **跨机器导入**：原工作区在本机不存在时自动改挂默认工作区并自动新建；`targetRoot` 可按原工作区目录名拆分到多个目录。
 - **自动适配模型路由**：原 provider/model 在本机不可用时自动追加 `model/selection`，切到当前宿主默认模型。
-- **跨工具迁移**：OpenClaw、Pi、Claude Code、Codex ↔ DSH；Codex 侧提供 Codex 插件（MCP server + skill）。
+- **跨工具迁移**：OpenClaw、Pi、Claude Code、Codex ↔ DSH；支持 ChatGPT raw conversation JSON（`mapping`/`current_node`）→ DSH；Codex 侧提供 Codex 插件（MCP server + skill）。
 - **零外部依赖、全本地**：ZIP 读写与 zstd 分帧均为自带的纯 JS 实现，Windows / macOS 通用。
 
 ## 与内置导出的关系
@@ -78,6 +78,7 @@ codex plugin add dsh-session-pack@dsh-session-pack
 npx dsh-session-pack pack --all --out ./sessions
 npx dsh-session-pack restore <zip>
 npx dsh-session-pack import --source codex --list
+npx dsh-session-pack import --source chatgpt --file <chatgpt-raw.json> --list
 npx dsh-session-pack export --to codex --session <id前缀>
 ```
 
@@ -145,12 +146,19 @@ dsh-pack-<范围>-<时间戳>.zip
 | Pi（JSONL） | ✅ | — |
 | Claude Code（JSONL） | ✅ | — |
 | Codex（rollout JSONL） | ✅ | ✅ Codex 插件（MCP + skill） |
+| ChatGPT raw conversation JSON | ✅（当前 `current_node` 分支） | — |
 
 ```bash
 dsh-session-pack import --source openclaw --list
 dsh-session-pack import --source claude-code --session <id前缀> --cwd <工作区>
+dsh-session-pack import --source chatgpt --file <chatgpt-raw.json> --cwd <工作区>
+dsh-session-pack import --source chatgpt --root <包含 JSON 的目录> --list
 dsh-session-pack export --to codex --session <id前缀>
 ```
+
+CLI 的 `import` 写完会话后，会在 `$DSH_HOME/storages/session-pack/inbox/` 放一条刷新请求。运行中的 DSH 0.3 Host 会在约半秒内把它挂到 cwd 对应的工作区，并通过 Session Controller 的 summary 通知已连接的客户端更新侧栏，不需要手动刷新或重启；DSH 未运行时会留到下次启动处理。DSH 内的 `/pack restore`、`restore_sessions`、`/pack attach`、`attach_session`、`attach_all_sessions` 也会发出同样的客户端更新。旧版 DSH 若没有 `sessionController.list` 就只完成写盘/挂载，不支持即时侧栏刷新。
+
+ChatGPT 来源支持单个 raw conversation 对象，也支持官方 `conversations.json` 的数组。只沿 `current_node` → root 的活动分支导入；保留用户/助手文本、思考摘要、工具调用与已保存的工具输出。附件只有引用元数据时会保留 `[图片：文件名]` / `[附件：文件名]` 占位，无法从 JSON 单独还原二进制文件；ChatGPT 存档中已截断的工具输出也无法补回。
 
 完整的格式细节、更新记录与排障说明见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
 

@@ -226,6 +226,17 @@ export function toDshRecords(ir) {
     continue;
   }
   closeTurn(records[records.length - 1]?.time ?? createdAt);
+  // External sources such as ChatGPT carry a real title. Imported titles are
+  // pinned as user titles (empty messageSeqs) so DSH's title generator does not
+  // immediately replace them with a title derived from the first prompt.
+  if (ir.pinTitle === true && typeof ir.title === 'string' && ir.title.trim()) {
+    records.push({
+      type: 'session/title',
+      seq: seq++,
+      time: (records[records.length - 1]?.time ?? createdAt) + 1,
+      data: { title: ir.title.trim(), messageSeqs: [], source: { kind: 'user' } },
+    });
+  }
   return records;
 }
 
